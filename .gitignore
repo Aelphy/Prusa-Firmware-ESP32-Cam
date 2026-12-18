@@ -68,3 +68,10 @@ Temporary Items
 
 # End of https://www.toptal.com/developers/gitignore/api/c++,macos
 
+### Local Arduino CLI & Build Artifacts ###
+/build/
+/ESP32_PrusaConnectCam/build/
+/libraries/
+/arduino-cli.yaml
+
+

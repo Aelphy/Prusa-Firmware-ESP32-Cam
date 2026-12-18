@@ -14,6 +14,26 @@
 
 #include "../../mcu_cfg.h"
 
+// Optional: report Buddy3D Camera firmware version ("3.1.7") to Prusa Connect
+// so the Prusa App suppresses Buddy3D firmware upgrade notifications.
+// Local ESP32 web UI always displays SW_VERSION ("1.1.4").
+#ifndef PRUSA_CONNECT_SPOOF_BUDDY_VERSION
+#define PRUSA_CONNECT_SPOOF_BUDDY_VERSION           true
+#endif
+
+#if (true == PRUSA_CONNECT_SPOOF_BUDDY_VERSION)
+#define PRUSA_CONNECT_FW_VERSION                    "3.1.7"
+#else
+#define PRUSA_CONNECT_FW_VERSION                    SW_VERSION
+#endif
+
+// Enable live WebRTC H.264 streaming in the Prusa App automatically on ESP32-S3 targets
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#define WEBRTC_STREAMING_SUPPORTED                  true
+#else
+#define WEBRTC_STREAMING_SUPPORTED                  false
+#endif
+
 #define SOCKETIO_FEATURES_SOCKETIO_COMMUNICATION    true   ///< communication have support for socketio communication
 #define SOCKETIO_FEATURES_SET_IMG_RESOLUTION        true   ///< communication have support for setting image resolution. The resolutions supported by the sensor, the same as on the web page
 #define SOCKETIO_FEATURES_SET_IMG_QUALITY           true   ///< communication have support for setting image quality
@@ -24,7 +44,7 @@
 #define SOCKETIO_FEATURES_SET_TIMELAPSE_TRIGGER     false  ///< communication have support for setting timelapse trigger
 #define SOCKETIO_FEATURES_SET_TIMELAPSE_VIDEO_MAKE  false  ///< communication have support for making timelapse video
 #define SOCKETIO_FEATURES_GET_TIMELAPSE_FILE_LIST   false  ///< communication have support for getting timelapse file list
-#define SOCKETIO_FEATURES_GET_VIDEO_STREAMING       false  ///< communication have support for video streaming
+#define SOCKETIO_FEATURES_GET_VIDEO_STREAMING       WEBRTC_STREAMING_SUPPORTED ///< communication have support for video streaming
 #define SOCKETIO_FEATURES_GET_RTSP_STREAM           true   ///< communication have support for getting RTSP stream. The URL of the MJPEG stream of the web server, it runs always
 #define SOCKETIO_FEATURES_GET_SNAPSHOT              true   ///< communication have support for getting snapshot
 #define SOCKETIO_FEATURES_SET_CAM_ROTATION_X        false  ///< communication have support for setting camera rotation
@@ -47,7 +67,7 @@
 #define SOCKETIO_FEATURES_GET_EXT_TEMPERATURE       false  ///< communication have support for getting external temperature
 #define SOCKETIO_FEATURES_GET_EXT_HUMIDITY          false  ///< communication have support for getting external humidity
 #define SOCKETIO_FEATURES_SET_VIDEO_QUALITY         true   ///< communication have support for setting video quality. SD/HD/FHD = resolution 640x480/1280x720/1920x1080 of the photo and the MJPEG stream. Not supported by the sensor = the highest supported resolution (OV2640: FHD = 1600x1200)
-#define SOCKETIO_FEATURES_WEB_RTC_COMMUNICATION     false  ///< communication have support for WebRTC communication
+#define SOCKETIO_FEATURES_WEB_RTC_COMMUNICATION     WEBRTC_STREAMING_SUPPORTED ///< communication have support for WebRTC communication
 #define SOCKETIO_FEATURES_TURN_VIDEO_QUALITY_CHANGE false  ///< communication have support for turning video quality change on/off
 #define SOCKETIO_FEATURES_TRIGGER_SCHEME            false  ///< communication have support for trigger scheme [original connect feature]
 #define SOCKETIO_FEATURES_IMAGING                   false  ///< communication have support for imaging control features [original connect feature]

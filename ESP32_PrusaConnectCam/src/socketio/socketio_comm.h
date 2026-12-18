@@ -33,6 +33,7 @@
 #define SOCKETIO_EVENT_FEATURES           "features"               ///< socket.io event for features
 #define SOCKETIO_EVENT_TRIGGER            "trigger"                ///< socket.io event for trigger
 #define SOCKETIO_EVENT_PROTOBUF_VERSION   "protobuf_version"       ///< socket.io event for protobuf version
+#define SOCKETIO_EVENT_WEBRTC             "webrtc"                 ///< socket.io event for WebRTC signaling
 
 /**
  * @brief acknowledgment codes, the same as in Prusa-Cam
@@ -106,6 +107,14 @@ private:
   void HandleEvent(const SioPacket *, const uint8_t *, size_t);
   void HandleTrigger(const SioPacket *, const uint8_t *, size_t);
   void HandleConfiguration(const SioPacket *, const uint8_t *, size_t);
+  void HandleWebRtc(const SioPacket *, const uint8_t *, size_t);
+  void SendPendingWebRtcOffer();
+
+  SemaphoreHandle_t WebRtcOfferLock;
+  volatile bool HasPendingOffer;
+  char PendingOfferReqId[SOCKETIO_REQUEST_ID_MAX_LEN];
+  char *PendingOfferSdp;
+  static bool QueueWebRtcOfferCb(const char *, const char *, void *);
   int32_t CheckConfiguration(const camera_protocol_ServerToCamera *, const char *, const char *);
   void SetCameraName(const char *);
   void SetLightFlash(const camera_protocol_CameraControl *);

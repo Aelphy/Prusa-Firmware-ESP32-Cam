@@ -31,6 +31,7 @@ Camera::Camera(Configuration* i_conf, Logs* i_log, int8_t i_FlashPin) {
 
   CameraFlashPin = i_FlashPin;
   StreamOnOff = false;
+  WebRtcYuvMode = false;
   FrameBufferHeld = false;
   MegaCcmSensor = false;
   FrameSizeSupported = 0x1FF;  /* all frame sizes from the web, until the sensor is detected */
@@ -115,7 +116,7 @@ void Camera::InitCameraModule() {
   CameraConfig.pin_sccb_scl = SIOC_GPIO_NUM;
   CameraConfig.pin_pwdn = PWDN_GPIO_NUM;
   CameraConfig.pin_reset = RESET_GPIO_NUM;
-  CameraConfig.xclk_freq_hz = 15000000;       // or 3000000; 16500000; 20000000
+  CameraConfig.xclk_freq_hz = 20000000;       // 20 MHz required by OV3660 (and standard for OV2640)
   CameraConfig.pixel_format = PIXFORMAT_JPEG; /* YUV422,GRAYSCALE,RGB565,JPEG */
 
   /* OV2640
@@ -423,10 +424,16 @@ void Camera::ApplyCameraCfg() {
   sensor->set_exposure_ctrl(sensor, exposure_ctrl);   // exposition controll 0 = disable , 1 = enable
   sensor->set_aec2(sensor, aec2);                     // enable exposition controll 0 = disable , 1 = enable
   sensor->set_ae_level(sensor, ae_level);             // automatic exposition level -2 to 2
-  sensor->set_aec_value(sensor, aec_value);           // expozition time - 0 to 1200
+  if ((OV3660_PID != sensor->id.PID) || (0 == exposure_ctrl)) {
+    sensor->set_aec_value(sensor, aec_value);         // expozition time - 0 to 1200
+  }
   sensor->set_gain_ctrl(sensor, gain_ctrl);           // automatic gain controll 0 = disable , 1 = enable
-  sensor->set_agc_gain(sensor, agc_gain);             // automatic gain controll level 0 to 30
-  sensor->set_gainceiling(sensor, (gainceiling_t)0);  // maximum gain 0 to 6
+  if ((OV3660_PID != sensor->id.PID) || (0 == gain_ctrl)) {
+    sensor->set_agc_gain(sensor, agc_gain);           // automatic gain controll level 0 to 30
+  }
+  if (OV3660_PID != sensor->id.PID) {
+    sensor->set_gainceiling(sensor, (gainceiling_t)0); // maximum gain 0 to 6 (on OV3660, 0 writes 0x0000 to 0x3A18/0x3A19 -> 0x gain / black image)
+  }
   sensor->set_bpc(sensor, bpc);                       // bad pixel correction 0 = disable , 1 = enable
   sensor->set_wpc(sensor, wpc);                       // white pixel correction 0 = disable , 1 = enable
   sensor->set_raw_gma(sensor, raw_gama);              // raw gama correction 0 = disable , 1 = enable
@@ -445,6 +452,9 @@ void Camera::ApplyCameraCfg() {
    @return none
 */
 void Camera::ReinitCameraModule() {
+  if (true == WebRtcYuvMode) {
+    return;
+  }
   xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
   esp_err_t err = esp_camera_deinit();
   if (err != ESP_OK) {
@@ -555,6 +565,12 @@ void Camera::GetCameraModel() {
    @return none
 */
 void Camera::CapturePhoto() {
+
+  /* Skip periodic JPEG capture while WebRTC owns the camera in YUV422 mode */
+  if (true == WebRtcYuvMode) {
+    CameraCaptureSuccess = false;
+    return;
+  }
 
   /* Check if photo is already sending */
   if (true == PhotoSending) {
@@ -673,6 +689,9 @@ void Camera::CapturePhoto() {
    @return bool - true = frame captured, false = capture failed
 */
 bool Camera::CaptureStream(camera_fb_t* i_buf) {
+  if (true == WebRtcYuvMode) {
+    return false;
+  }
   if (xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY)) {
     int attempts = 0;
     const int maxAttempts = 5;
@@ -825,6 +844,7 @@ bool Camera::CaptureStream(camera_fb_t* i_buf) {
 */
 void Camera::CaptureReturnFrameBuffer() {
   xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
+  CameraCaptureSuccess = false;
   ReturnFrameBufferToDriver();
   xSemaphoreGive(frameBufferSemaphore);
 }
@@ -1635,6 +1655,81 @@ uint16_t Camera::GetCameraFlashTime() {
 
 uint8_t Camera::GetCameraImageRotation() {
   return imageExifRotation;
+}
+
+bool Camera::StartWebRtcYuv(uint16_t width, uint16_t height) {
+  (void)width;
+  (void)height;
+  xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
+  CameraCaptureSuccess = false;
+  ReturnFrameBufferToDriver();
+  esp_camera_deinit();
+  FrameBufferHeld = false;
+  delay(50);
+
+  camera_config_t yuv_cfg = CameraConfig;
+  yuv_cfg.xclk_freq_hz = 20000000;
+  yuv_cfg.pixel_format = PIXFORMAT_YUV422;
+  yuv_cfg.frame_size = FRAMESIZE_VGA;  // 640x480
+  yuv_cfg.fb_count = 3;                // Triple-buffered GDMA in 8MB PSRAM for zero dropped VSYNCs
+  yuv_cfg.grab_mode = CAMERA_GRAB_LATEST;
+  yuv_cfg.fb_location = CAMERA_FB_IN_PSRAM;
+  yuv_cfg.jpeg_buffer_size = 0;
+
+  esp_err_t err = esp_camera_init(&yuv_cfg);
+  if (err != ESP_OK) {
+    log->AddEvent(LogLevel_Error, F("WebRTC YUV422 camera init failed: "), String(err, HEX));
+    InitCameraModule();
+    ApplyCameraCfg();
+    WebRtcYuvMode = false;
+    xSemaphoreGive(frameBufferSemaphore);
+    return false;
+  }
+
+  ApplyCameraCfg();
+  sensor_t *s = esp_camera_sensor_get();
+  if (s && s->id.PID == OV3660_PID && s->set_pll) {
+    // Override esp32-camera's legacy 4.44-fps classic-ESP32 YUV422 PLL throttle:
+    // 20 MHz XCLK -> VCO=300 MHz, PLLCLK=120 MHz, SYSCLK=30 MHz (~16.7 fps), PCLK=20 MHz (glitch-free DVP)
+    s->set_pll(s, 0, 15, 1, 0, 0, 3, 1, 3);
+  }
+  WebRtcYuvMode = true;
+  xSemaphoreGive(frameBufferSemaphore);
+  return true;
+}
+
+void Camera::StopWebRtcYuv() {
+  xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
+  if (true == WebRtcYuvMode) {
+    WebRtcYuvMode = false;
+    esp_camera_deinit();
+    FrameBufferHeld = false;
+    delay(50);
+    InitCameraModule();
+    ApplyCameraCfg();
+    CaptureRequest = true;
+  }
+  xSemaphoreGive(frameBufferSemaphore);
+}
+
+camera_fb_t *Camera::GrabWebRtcYuvFrame() {
+  if (false == WebRtcYuvMode) return NULL;
+  camera_fb_t *fb = NULL;
+  if (xSemaphoreTake(frameBufferSemaphore, pdMS_TO_TICKS(100))) {
+    if (true == WebRtcYuvMode) {
+      fb = esp_camera_fb_get();
+    }
+    xSemaphoreGive(frameBufferSemaphore);
+  }
+  return fb;
+}
+
+void Camera::ReturnWebRtcYuvFrame(camera_fb_t *fb) {
+  if (!fb) return;
+  if (xSemaphoreTake(frameBufferSemaphore, pdMS_TO_TICKS(100))) {
+    esp_camera_fb_return(fb);
+    xSemaphoreGive(frameBufferSemaphore);
+  }
 }
 
 /* EOF */

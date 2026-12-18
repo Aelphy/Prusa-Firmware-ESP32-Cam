@@ -13,13 +13,13 @@
 #define _MCU_CFG_H_
 
 /* ----------------- CAMERA TYPE  ---------------*/
-#define AI_THINKER_ESP32_CAM            true
+#define AI_THINKER_ESP32_CAM            false
 #define ESP32_WROVER_DEV                false
 #define CAMERA_MODEL_ESP32_S3_DEV_CAM   false
 #define CAMERA_MODEL_ESP32_S3_EYE_2_2   false
 #define CAMERA_MODEL_XIAO_ESP32_S3_CAM  false
 #define CAMERA_MODEL_ESP32_S3_CAM       false
-#define ESP32_S3_WROOM_FREENOVE         false
+#define ESP32_S3_WROOM_FREENOVE         true
 #define M5STACK_TIMERCAMERA             false
 #define ESP32_M5_UNIT_CAMS3             false
 
@@ -95,7 +95,7 @@ extern char SwBuild[SW_BUILD_MAX_LEN];                      ///< build string, v
 #define SOCKETIO_AUTH_ACK_TIMEOUT     10000                   ///< timeout for the acknowledgment of the authentication [ms]
 #define SOCKETIO_AUTH_FAIL_RETRY      300000                  ///< next connection after the failed authentication [ms]
 #define SOCKETIO_REAUTH_INTERVAL      (12UL * 60UL * 60UL * 1000UL)  ///< periodic authentication, 12 hours [ms]
-#define SOCKETIO_ENCODE_BUFFER_SIZE   1024                    ///< buffer for the encoded protobuf message, in PSRAM [B]
+#define SOCKETIO_ENCODE_BUFFER_SIZE   4096                    ///< buffer for the encoded protobuf message, in PSRAM [B]
 #define SOCKETIO_LOG_DATA_MAX_LEN     256                     ///< maximum data of the received message in the log (hex text 3 B for each byte, buffer in PSRAM) [B]
 #define SOCKETIO_REQUEST_ID_MAX_LEN   64                      ///< maximum length of the request ID from the server incl. NUL [B]
 #define SOCKETIO_CONFIG_STRING_MAX_LEN 64                     ///< buffer for the camera name from the server incl. NUL, longer name = decoding error. Printing job name only for the log, longer is truncated [B]

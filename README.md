@@ -1,4 +1,12 @@
-# PrusaConnect ESP32-CAM
+# PrusaConnect ESP32-CAM (ESP32-S3 Live WebRTC H.264 + OV3660 Fork)
+
+> ### Fork Highlights
+> - **Live WebRTC H.264 Video in the Prusa App (ESP32-S3 + PSRAM):** Tapping **Play** in the Prusa mobile app streams live `640×480` H.264 video directly from the ESP32-S3 camera (Buddy3D-style), then seamlessly restores full-resolution JPEG snapshots to Prusa Connect when closed.
+>   - **Custom Dual-Core Xtensa ESP32-S3 PIE 128-bit SIMD H.264 Encoder (`src/webrtc/h264_enc_pie.*`):** Captures triple-buffered raw `YUV422` straight from the sensor (zero JPEG decode), unlocks OV3660's `30 MHz SYSCLK / 20 MHz PCLK` VGA timing (`~16.7 fps` sensor readout vs `esp32-camera`'s legacy `4.4–5.5 fps` non-JPEG cap), deinterleaves `YUYV → YUV420` via `ee.vunzip.8`, and encodes 2-slice parallel Constrained Baseline H.264 across Core 0 + Core 1 (`I_16x16` + PIE SIMD `16×4` diff & dual `4×4` 2D DCT + 32-bit quant + quantization-error-free temporal `P_SKIP` via `ee.vmulas.s8.accx`) at **`~16 fps` live `640×480`** (`28–31 fps` P-frame encoder throughput, `~127–177 ms` IDR keyframes).
+>   - **Self-Contained Lightweight WebRTC Stack (`src/webrtc/`):** ICE/STUN (`host` + `srflx`), DTLS 1.2 Server (`TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `use_srtp`, `extended_master_secret`) powered by ESP-IDF v6.1 TF-PSA-Crypto hardware acceleration, SRTP (`AES_CM_128_HMAC_SHA1_80`), and RFC 6184 RTP/FU-A packetization in ~44 KB of flash.
+> - **OV3660 Black-Image Fix (`src/camera/camera.cpp`):** Fixes the pitch-black image bug on OV3660 modules (`20 MHz` XCLK, skips `set_gainceiling(0)` which writes `0x0000` / 0× max gain to OV3660 registers `0x3A18`/`0x3A19`, and guards manual AEC/AGC overrides when auto modes are active).
+> - **Optional Buddy3D Version Prompt Suppression:** `PRUSA_CONNECT_SPOOF_BUDDY_VERSION` in `ESP32_PrusaConnectCam/src/socketio/socketio_features.h` reports `"3.1.7"` to Prusa Connect to hide Buddy3D firmware update banners while keeping `"1.1.4"` on the local web UI.
+> - **Current Limitation:** ICE uses LAN `host` + STUN `srflx` candidates without a TURN relay client; streaming works on local Wi-Fi and standard NATs, but strict symmetric cellular carrier NATs may block direct UDP without TURN.
 
 This repository includes source code and firmware releases for the **ESP32-cam** module programmed in the **Arduino IDE**. Currently, several versions of boards built on **ESP32/ESP32S3** processors with a camera chip are supported. You can find a list of supported boards below. Additionally, for each supported board, there is a guide on how to upload the firmware, how to compile code for it, some basic information and a list of known issues for this particular board.
 

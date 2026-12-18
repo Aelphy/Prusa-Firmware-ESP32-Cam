@@ -318,7 +318,7 @@ void PrusaConnect::SendInfoToBackend() {
 
     JsonObject config = json_data["config"].to<JsonObject>();
     config["name"] = wifi->GetMdns();
-    config["firmware"] = SW_VERSION;
+    config["firmware"] = PRUSA_CONNECT_FW_VERSION;
     config["manufacturer"] = F("Prusa");
     config["model"] = BOARD_NAME;
 

@@ -78,6 +78,7 @@ private:
   String Photo;                             ///< photo in string format
   bool StreamOnOff;                         ///< stream on/off
   bool StreamSendingPhoto;                  ///< sending photo to Prusa Connect during stream
+  volatile bool WebRtcYuvMode;              ///< true while WebRTC owns the sensor in YUV422 mode
   SemaphoreHandle_t frameBufferSemaphore;   ///< semaphore for frame buffer
   float StreamAverageFps;                   ///< stream average fps
   uint16_t StreamAverageSize;               ///< stream average size
@@ -110,6 +111,10 @@ public:
   void SetStreamStatus(bool);
   bool GetStreamStatus();
   bool GetCameraCaptureSuccess();
+  bool StartWebRtcYuv(uint16_t width, uint16_t height);
+  void StopWebRtcYuv();
+  camera_fb_t *GrabWebRtcYuvFrame();
+  void ReturnWebRtcYuvFrame(camera_fb_t *fb);
 
   void StreamSetFrameSize(uint16_t);
   void StreamSetFrameFps(float);
