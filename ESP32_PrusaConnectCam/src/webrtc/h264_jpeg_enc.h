@@ -122,10 +122,12 @@ private:
   int16_t          (*TopCb)[64];  // <= 15.0 KB internal L1 SRAM
   int16_t          (*TopCr)[64];  // <= 15.0 KB internal L1 SRAM
   TopHalfMeta       *TopMeta;     // <=  6.1 KB internal L1 SRAM
+  uint8_t           *RowSkip;     // <=  120 B internal L1 SRAM
+  H264MbDctSig      *RowSigs;     // <= 11.5 KB 16-byte aligned scratch row signatures
   JpegHalfMbDct     *BotHalf;     // 576 B scratch bottom MCU in internal L1 SRAM
   JpegParseCtx      *Jctx;        // 6.2 KB LUT Huffman context in fast internal SRAM (off stack!)
   JpegFullMbDct     *LocalMb;     // Scratch MB in internal SRAM (off stack!)
-  JpegFullMbDct     *Slice0Mbs;   // MidMbY * MbW (PSRAM queue for Core 0 Slice 0)
+  JpegFullMbDct     *Slice0Mbs;   // 32-row ring buffer (32 * MbW) in PSRAM for Core 0 Slice 0
   uint8_t           *Slice0Skip;  // MidMbY * MbW (1 = P_SKIP, 0 = coded in Slice0Mbs)
 
   H264JpegSliceCtx   Slices[2];
@@ -135,6 +137,7 @@ private:
   SemaphoreHandle_t  WorkDoneSem;
   volatile bool      WorkerExit;
   volatile uint16_t  Slice0RowsReady;
+  volatile uint16_t  Slice0RowsConsumed;
   volatile bool      JobAbort;
   bool               JobIsIdr;
   bool               JobIs420;

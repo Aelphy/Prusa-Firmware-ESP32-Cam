@@ -384,8 +384,8 @@ void WebRtcSession::OnRequest(const char *req_id, uint32_t fps, uint32_t ttl_sec
 
   xSemaphoreTake(Lock, portMAX_DELAY);
   strncpy(ReqId, req_id ? req_id : "", sizeof(ReqId) - 1); ReqId[sizeof(ReqId) - 1] = '\0';
-  // Uncap beyond Prusa App's conservative 12 fps hint: target up to 25 fps on ESP32-S3 dual-core PIE
-  TargetFps = (fps > 25 && fps <= 30) ? fps : 25;
+  // Uncap beyond Prusa App's conservative 12 fps hint: target up to 30 fps on ESP32-S3 dual-core PIE
+  TargetFps = 30;
   TtlSec = (ttl_sec >= 10 && ttl_sec <= 3600) ? ttl_sec : 300;
   strncpy(StunHost, (stun_host && stun_host[0]) ? stun_host : "stun1.l.google.com", sizeof(StunHost) - 1);
   StunHost[sizeof(StunHost) - 1] = '\0';
@@ -642,7 +642,7 @@ void WebRtcSession::TaskLoop() {
           ok = Encoder.Init(640, 480) && SystemCamera.StartWebRtcYuv(640, 480);
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
-          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 38 : 33;
+          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 50 : 38;
           ok = JpegEncoder.Init(StreamW, StreamH) && SystemCamera.StartWebRtcJpeg(tfs, jq);
         }
 
@@ -687,7 +687,7 @@ void WebRtcSession::TaskLoop() {
           ok = Encoder.Init(640, 480) && SystemCamera.StartWebRtcYuv(640, 480);
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
-          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 38 : 33;
+          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 50 : 38;
           ok = JpegEncoder.Init(StreamW, StreamH) && SystemCamera.StartWebRtcJpeg(tfs, jq);
         }
         if (!ok) {
@@ -707,9 +707,11 @@ void WebRtcSession::TaskLoop() {
     }
 
     // Grab frame from OV3660, encode/transcode to H.264, and send over SRTP
+    bool did_frame = false;
     if (SrtpStarted && FrameBuf && (now - LastFrameMs >= frame_interval_ms)) {
       camera_fb_t *fb = SystemCamera.GrabWebRtcYuvFrame();
       if (fb) {
+        did_frame = true;
         LastFrameMs = now;
         H264PieStats st = {};
         size_t flen = 0;
@@ -751,7 +753,9 @@ void WebRtcSession::TaskLoop() {
       }
     }
 
-    vTaskDelay(1);
+    if (!did_frame) {
+      vTaskDelay(1);
+    }
   }
 
   Serial.println(F("[WEBRTC] Session ended, restoring JPEG camera mode"));
