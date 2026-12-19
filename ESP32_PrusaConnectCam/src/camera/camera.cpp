@@ -442,6 +442,13 @@ void Camera::ApplyCameraCfg() {
   sensor->set_vflip(sensor, vflip);                   // vertical flip 0 = disable , 1 = enable
   sensor->set_dcw(sensor, 1);                         // 0 = disable , 1 = enable
   sensor->set_colorbar(sensor, 0);                    // external collor lines, 0 = disable , 1 = enable
+  if (OV3660_PID == sensor->id.PID && sensor->set_reg) {
+    // Keep OV3660 ISP in Gain-Adaptive Auto-Denoise + Auto-Sharpness mode (0x5308[6,4] = 0)
+    // and strengthen low-light bilateral denoise slope (0x5304/0x5305) without blurring bright scenes:
+    sensor->set_reg(sensor, 0x5308, 0x50, 0x00);
+    sensor->set_reg(sensor, 0x5304, 0xFF, 0x0C);
+    sensor->set_reg(sensor, 0x5305, 0xFF, 0x44);
+  }
 }
 
 /**
@@ -1738,6 +1745,15 @@ bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality) {
     TFrameSize = saved_fs;
   }
   ApplyCameraCfg();
+  sensor_t *s = esp_camera_sensor_get();
+  if (s && s->id.PID == OV3660_PID) {
+    // For 16:9 HD/FHD (1092 active rows, default VTS=1322 with 230 blanking lines), trim VTS to 1124 (0x0464)
+    // for +18% faster readout (~19.5 fps max in lit scenes) while leaving 0x3A02/0x3A14 unclamped for dark scenes:
+    if ((fs == FRAMESIZE_HD || fs == FRAMESIZE_FHD) && s->set_reg) {
+      s->set_reg(s, 0x380E, 0xFF, 0x04);
+      s->set_reg(s, 0x380F, 0xFF, 0x64);
+    }
+  }
   WebRtcYuvMode = true;
   xSemaphoreGive(frameBufferSemaphore);
   return true;

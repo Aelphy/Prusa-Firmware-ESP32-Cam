@@ -10,11 +10,11 @@
 
 #include "h264_enc_pie.h"
 
-// Persistent 20-byte reconstructed border sums per 16x16 macroblock for zero-drift
-// I_16x16_DC and Chroma_8x8_DC prediction without storing a multi-MB pixel reference frame.
+// Persistent 48-byte reconstructed border pixels/sums per 16x16 macroblock for zero-drift
+// 3-mode I_16x16 (Vertical, Horizontal, DC) and Chroma_8x8_DC prediction without a multi-MB pixel reference frame.
 struct H264MbBorderState {
-  uint16_t bot_y_sum;
-  uint16_t right_y_sum;
+  uint8_t  bot_y[16];
+  uint8_t  right_y[16];
   uint16_t bot_cb_s0, bot_cb_s1;
   uint16_t right_cb_s2, right_cb_s3;
   uint16_t bot_cr_s0, bot_cr_s1;

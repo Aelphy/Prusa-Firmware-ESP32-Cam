@@ -642,7 +642,7 @@ void WebRtcSession::TaskLoop() {
           ok = Encoder.Init(640, 480) && SystemCamera.StartWebRtcYuv(640, 480);
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
-          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 50 : 38;
+          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 50 : 35;
           ok = JpegEncoder.Init(StreamW, StreamH) && SystemCamera.StartWebRtcJpeg(tfs, jq);
         }
 
@@ -687,7 +687,7 @@ void WebRtcSession::TaskLoop() {
           ok = Encoder.Init(640, 480) && SystemCamera.StartWebRtcYuv(640, 480);
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
-          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 50 : 38;
+          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 50 : 35;
           ok = JpegEncoder.Init(StreamW, StreamH) && SystemCamera.StartWebRtcJpeg(tfs, jq);
         }
         if (!ok) {

@@ -1041,7 +1041,9 @@ H264PieEncoder::EncodeSlice(int slice_idx, uint16_t mby_start, uint16_t mby_end,
     bw_put(&bw, 0, 1);                       // adaptive_ref_pic_marking_mode_flag = 0
   }
   bw_put_se(&bw, (int32_t)qp - 26);          // slice_qp_delta
-  bw_put_ue(&bw, 1);                         // disable_deblocking_filter_idc = 1 (off across frame & slices)
+  bw_put_ue(&bw, 2);                         // disable_deblocking_filter_idc = 2 (decoder GPU deblocks within slice!)
+  bw_put_se(&bw, -1);                        // slice_alpha_c0_offset_div2 = -1
+  bw_put_se(&bw, -1);                        // slice_beta_offset_div2 = -1
 
   memset(sc.TopNzY, 0, MbW * 4);
   memset(sc.TopNzCb, 0, MbW * 2);
@@ -1452,11 +1454,11 @@ size_t H264PieEncoder::EncodeYuyvFrame(const uint8_t *yuyv, uint8_t *out_buf, si
     IdrPicId++;
     if (out_pos > 26000 && Qp < 40) Qp += 3;
     else if (out_pos > 18000 && Qp < 40) Qp += 2;
-    else if (out_pos < 10000 && Qp > 25) Qp -= 1;
+    else if (out_pos < 10000 && Qp > 22) Qp -= 1;
   } else {
     if (out_pos > 11000 && Qp < 40) Qp += 2;
     else if (out_pos > 6500 && Qp < 40) Qp += 1;
-    else if (out_pos < 2200 && Qp > 25) Qp -= 1;
+    else if (out_pos < 2200 && Qp > 22) Qp -= 1;
   }
 
   FrameNum++;

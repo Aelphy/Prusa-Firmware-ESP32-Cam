@@ -704,6 +704,31 @@ InverseDct4x4ScalarPred(const int32_t in[16], uint8_t pred_dc, uint8_t rec[16]) 
   }
 }
 
+static void __attribute__((noinline, optimize("O2")))
+InverseDct4x4BlockPred(const int32_t in[16], const uint8_t pred[16], uint8_t rec[16]) {
+  int32_t tmp[16];
+  for (int i = 0; i < 4; i++) {
+    int32_t x0 = in[i*4+0], x1 = in[i*4+1], x2 = in[i*4+2], x3 = in[i*4+3];
+    int32_t e0 = x0 + x2, e1 = x0 - x2;
+    int32_t e2 = (x1 >> 1) - x3, e3 = x1 + (x3 >> 1);
+    tmp[i*4+0] = e0 + e3; tmp[i*4+1] = e1 + e2;
+    tmp[i*4+2] = e1 - e2; tmp[i*4+3] = e0 - e3;
+  }
+  for (int j = 0; j < 4; j++) {
+    int32_t x0 = tmp[0+j], x1 = tmp[4+j], x2 = tmp[8+j], x3 = tmp[12+j];
+    int32_t e0 = x0 + x2, e1 = x0 - x2;
+    int32_t e2 = (x1 >> 1) - x3, e3 = x1 + (x3 >> 1);
+    rec[0*4+j] = ClampU8((int32_t)pred[0*4+j] + ((e0 + e3 + 32) >> 6));
+    rec[1*4+j] = ClampU8((int32_t)pred[1*4+j] + ((e1 + e2 + 32) >> 6));
+    rec[2*4+j] = ClampU8((int32_t)pred[2*4+j] + ((e1 - e2 + 32) >> 6));
+    rec[3*4+j] = ClampU8((int32_t)pred[3*4+j] + ((e0 - e3 + 32) >> 6));
+  }
+}
+
+static inline uint32_t Abs32(int32_t v) {
+  return (v < 0) ? (uint32_t)(-v) : (uint32_t)v;
+}
+
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
 // 16-bit PIE SIMD Parseval DCT-signature SSD:
 // 4 x 128-bit vectors for Luma (32 int16), 2 x 128-bit vectors for Chroma (16 int16)
@@ -866,7 +891,7 @@ bool H264JpegDctEncoder::Init(uint16_t width, uint16_t height) {
   LevelIdc = (total_mbs <= 1620U) ? 30 : ((total_mbs <= 3600U) ? 31 : 40);
   FrameNum = 0;
   IdrPicId = 0;
-  Qp = (total_mbs > 3600U) ? 30 : 28;
+  Qp = (total_mbs > 3600U) ? 28 : 26;
 
   Borders    = (H264MbBorderState *)heap_caps_calloc(total_mbs, sizeof(H264MbBorderState), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   DctSigs    = (H264MbDctSig *)heap_caps_aligned_alloc(16, total_mbs * sizeof(H264MbDctSig), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -989,50 +1014,123 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
   const H264MbBorderState *top_b  = has_top  ? &Borders[mb_idx - MbW] : NULL;
   const H264MbBorderState *left_b = has_left ? &Borders[mb_idx - 1]   : NULL;
 
-  // 1. Exact I_16x16_DC predictor p_dc from persistent reconstructed neighbor border sums
+  // 1. Exact 3-mode I_16x16 (0=Vertical, 1=Horizontal, 2=DC) spatial predictors in 4x4 H.264 DCT space!
+  uint32_t top_sum = 0, left_sum = 0;
+  int32_t th4[4][4], lh4[4][4];
+  if (has_top) {
+    for (int bx = 0; bx < 4; bx++) {
+      const uint8_t *t = top_b->bot_y + bx * 4;
+      top_sum += (uint32_t)t[0] + t[1] + t[2] + t[3];
+      int32_t s0 = (int32_t)t[0] + t[3], s3 = (int32_t)t[0] - t[3];
+      int32_t s1 = (int32_t)t[1] + t[2], s2 = (int32_t)t[1] - t[2];
+      th4[bx][0] = 4 * (s0 + s1);
+      th4[bx][1] = 4 * ((s3 << 1) + s2);
+      th4[bx][2] = 4 * (s0 - s1);
+      th4[bx][3] = 4 * (s3 - (s2 << 1));
+    }
+  }
+  if (has_left) {
+    for (int by = 0; by < 4; by++) {
+      const uint8_t *l = left_b->right_y + by * 4;
+      left_sum += (uint32_t)l[0] + l[1] + l[2] + l[3];
+      int32_t s0 = (int32_t)l[0] + l[3], s3 = (int32_t)l[0] - l[3];
+      int32_t s1 = (int32_t)l[1] + l[2], s2 = (int32_t)l[1] - l[2];
+      lh4[by][0] = 4 * (s0 + s1);
+      lh4[by][1] = 4 * ((s3 << 1) + s2);
+      lh4[by][2] = 4 * (s0 - s1);
+      lh4[by][3] = 4 * (s3 - (s2 << 1));
+    }
+  }
+
   uint8_t p_dc = 128;
   if (has_top && has_left) {
-    p_dc = (uint8_t)((top_b->bot_y_sum + left_b->right_y_sum + 16U) >> 5);
+    p_dc = (uint8_t)((top_sum + left_sum + 16U) >> 5);
   } else if (has_top) {
-    p_dc = (uint8_t)((top_b->bot_y_sum + 8U) >> 4);
+    p_dc = (uint8_t)((top_sum + 8U) >> 4);
   } else if (has_left) {
-    p_dc = (uint8_t)((left_b->right_y_sum + 8U) >> 4);
+    p_dc = (uint8_t)((left_sum + 8U) >> 4);
   }
   int32_t luma_dc_bias = 16 * (128 - (int32_t)p_dc);
 
-  // 2. Direct Q12 fused 8x8 DCT -> sixteen 4x4 H.264 blocks + 32-bit quant
-  int32_t y_dc_mat[16];
-  int16_t y_ac_q[16][15];
-  uint8_t y_ac_nz[16];
-  bool any_y_ac = false;
-
+  // 2. Direct Q12 fused 8x8 DCT -> sixteen 4x4 H.264 blocks + DCT-domain 3-mode cost selection
+  int32_t w16[4][4][16];
+  uint32_t cost_dc = 0, cost_vert = 0, cost_horz = 0;
   for (int q = 0; q < 4; q++) {
     int qy = (q >> 1) * 2;
     int qx = (q & 1) * 2;
     int32_t w4[2][2][16];
     FusedLuma8x8To4x4x4(mb.y[q], mb.y_rmask[q], w4);
-
     for (int sy = 0; sy < 2; sy++) {
       for (int sx = 0; sx < 2; sx++) {
         int by = qy + sy, bx = qx + sx;
-        uint8_t blk = kZOrderBlk[by][bx];
-        const int32_t *w = w4[sy][sx];
-        y_dc_mat[by * 4 + bx] = w[0] + luma_dc_bias;
-
-        uint8_t nz = 0;
-        for (int k = 1; k < 16; k++) {
-          uint8_t pos = kZigZag4x4[k];
-          int16_t qv = Quant32(w[pos], kMf[qp_mod6][kPosType[pos]], qbits, f_intra);
-          y_ac_q[blk][k - 1] = qv;
-          if (qv != 0) nz++;
+        int32_t *dst_w = w16[by][bx];
+        memcpy(dst_w, w4[sy][sx], 16 * sizeof(int32_t));
+        uint32_t row0_mag = Abs32(dst_w[1]) + Abs32(dst_w[2]) + Abs32(dst_w[3]);
+        uint32_t col0_mag = Abs32(dst_w[4]) + Abs32(dst_w[8]) + Abs32(dst_w[12]);
+        cost_dc += Abs32(dst_w[0] + luma_dc_bias) + row0_mag + col0_mag;
+        if (has_top) {
+          cost_vert += Abs32(dst_w[0] + 2048 - th4[bx][0]) +
+                       Abs32(dst_w[1] - th4[bx][1]) +
+                       Abs32(dst_w[2] - th4[bx][2]) +
+                       Abs32(dst_w[3] - th4[bx][3]) + col0_mag;
         }
-        y_ac_nz[blk] = nz;
-        if (nz > 0) any_y_ac = true;
+        if (has_left) {
+          cost_horz += Abs32(dst_w[0] + 2048 - lh4[by][0]) +
+                       Abs32(dst_w[4]  - lh4[by][1]) +
+                       Abs32(dst_w[8]  - lh4[by][2]) +
+                       Abs32(dst_w[12] - lh4[by][3]) + row0_mag;
+        }
       }
     }
   }
 
-  // 3. Luma 16x16 4x4 Hadamard DC + inverse Hadamard + border-only (7 sub-blocks) reconstruction
+  int best_mode = 2;  // DC
+  uint32_t best_cost = cost_dc;
+  if (has_top && cost_vert < best_cost) {
+    best_cost = cost_vert;
+    best_mode = 0;    // Vertical
+  }
+  if (has_left && cost_horz < best_cost) {
+    best_mode = 1;    // Horizontal
+  }
+
+  int32_t y_dc_mat[16];
+  int16_t y_ac_q[16][15];
+  uint8_t y_ac_nz[16];
+  bool any_y_ac = false;
+
+  for (int by = 0; by < 4; by++) {
+    for (int bx = 0; bx < 4; bx++) {
+      uint8_t blk = kZOrderBlk[by][bx];
+      int32_t *w = w16[by][bx];
+      if (best_mode == 0) {
+        w[0] = w[0] + 2048 - th4[bx][0];
+        w[1] -= th4[bx][1];
+        w[2] -= th4[bx][2];
+        w[3] -= th4[bx][3];
+      } else if (best_mode == 1) {
+        w[0]  = w[0] + 2048 - lh4[by][0];
+        w[4]  -= lh4[by][1];
+        w[8]  -= lh4[by][2];
+        w[12] -= lh4[by][3];
+      } else {
+        w[0] += luma_dc_bias;
+      }
+      y_dc_mat[by * 4 + bx] = w[0];
+
+      uint8_t nz = 0;
+      for (int k = 1; k < 16; k++) {
+        uint8_t pos = kZigZag4x4[k];
+        int16_t qv = Quant32(w[pos], kMf[qp_mod6][kPosType[pos]], qbits, f_intra);
+        y_ac_q[blk][k - 1] = qv;
+        if (qv != 0) nz++;
+      }
+      y_ac_nz[blk] = nz;
+      if (nz > 0) any_y_ac = true;
+    }
+  }
+
+  // 3. Luma 16x16 4x4 Hadamard DC + inverse Hadamard + border-only (7 sub-blocks) exact pixel reconstruction
   int32_t dc_had[16];
   Hadamard4x4(y_dc_mat, dc_had, true);
   int16_t y_dc_q[16];
@@ -1049,16 +1147,29 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
   int scale_dc = kLevelScale[qp_mod6][0];
   int shift_dc = qp_div6 - 2;
 
+  H264MbBorderState new_b = {};
   static const uint8_t kBorderLumaBlks[7] = { 5, 7, 10, 11, 13, 14, 15 };
-  uint16_t bot_y_sum = 0, right_y_sum = 0;
   for (int bi = 0; bi < 7; bi++) {
     uint8_t blk = kBorderLumaBlks[bi];
     int bx = kLumaBlkX[blk], by = kLumaBlkY[blk];
+    uint8_t pred4[16];
+    if (best_mode == 0) {
+      for (int r = 0; r < 4; r++) memcpy(pred4 + r * 4, top_b->bot_y + bx * 4, 4);
+    } else if (best_mode == 1) {
+      for (int r = 0; r < 4; r++) memset(pred4 + r * 4, left_b->right_y[by * 4 + r], 4);
+    } else {
+      memset(pred4, p_dc, 16);
+    }
+
     int32_t dc_val = (dc_inv[by * 4 + bx] * scale_dc) << shift_dc;
     if (y_ac_nz[blk] == 0) {
-      uint16_t px4 = 4U * (uint16_t)ClampU8((int32_t)p_dc + ((dc_val + 32) >> 6));
-      if (bx == 3) right_y_sum += px4;
-      if (by == 3) bot_y_sum   += px4;
+      int32_t d = (dc_val + 32) >> 6;
+      if (bx == 3) {
+        for (int r = 0; r < 4; r++) new_b.right_y[by * 4 + r] = ClampU8((int32_t)pred4[r * 4 + 3] + d);
+      }
+      if (by == 3) {
+        for (int c = 0; c < 4; c++) new_b.bot_y[bx * 4 + c]   = ClampU8((int32_t)pred4[12 + c]    + d);
+      }
     } else {
       int32_t idct_in[16] = {0};
       idct_in[0] = dc_val;
@@ -1070,9 +1181,13 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
         }
       }
       uint8_t rec4[16];
-      InverseDct4x4ScalarPred(idct_in, p_dc, rec4);
-      if (bx == 3) right_y_sum += (uint16_t)rec4[3] + rec4[7] + rec4[11] + rec4[15];
-      if (by == 3) bot_y_sum   += (uint16_t)rec4[12] + rec4[13] + rec4[14] + rec4[15];
+      InverseDct4x4BlockPred(idct_in, pred4, rec4);
+      if (bx == 3) {
+        for (int r = 0; r < 4; r++) new_b.right_y[by * 4 + r] = rec4[r * 4 + 3];
+      }
+      if (by == 3) {
+        for (int c = 0; c < 4; c++) new_b.bot_y[bx * 4 + c]   = rec4[12 + c];
+      }
     }
   }
 
@@ -1081,9 +1196,6 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
   int16_t cb_ac_q[4][15], cr_ac_q[4][15];
   uint8_t cb_ac_nz[4], cr_ac_nz[4];
   bool any_c_dc = false, any_c_ac = false;
-  H264MbBorderState new_b = {};
-  new_b.bot_y_sum = bot_y_sum;
-  new_b.right_y_sum = right_y_sum;
 
   for (int ch = 0; ch < 2; ch++) {
     uint16_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
@@ -1200,10 +1312,10 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
   }
   Borders[mb_idx] = new_b;
 
-  // 5. Write CAVLC bitstream (best_mode = 2: I_16x16_DC)
+  // 5. Write CAVLC bitstream (best_mode: 0=Vertical, 1=Horizontal, 2=DC)
   int cbp_chroma = any_c_ac ? 2 : (any_c_dc ? 1 : 0);
   int cbp_luma = any_y_ac ? 1 : 0;
-  uint32_t i_mb_type = 1U + 2U + 4U * (uint32_t)cbp_chroma + 12U * (uint32_t)cbp_luma;
+  uint32_t i_mb_type = 1U + (uint32_t)best_mode + 4U * (uint32_t)cbp_chroma + 12U * (uint32_t)cbp_luma;
   bw_put_ue(bw, is_idr ? i_mb_type : (i_mb_type + 5U));
   bw_put_ue(bw, 0);  // intra_chroma_pred_mode = 0 (DC)
   bw_put_se(bw, 0);  // mb_qp_delta = 0
@@ -1287,7 +1399,9 @@ H264JpegDctEncoder::EncodeSlice0Worker() {
     bw_put(&bw, 0, 1);
   }
   bw_put_se(&bw, (int32_t)qp - 26);
-  bw_put_ue(&bw, 1);                         // disable_deblocking_filter_idc = 1
+  bw_put_ue(&bw, 2);                         // disable_deblocking_filter_idc = 2 (decoder GPU deblocks within slice!)
+  bw_put_se(&bw, -1);                        // slice_alpha_c0_offset_div2 = -1 (gentle seam smoothing, crisp edges)
+  bw_put_se(&bw, -1);                        // slice_beta_offset_div2 = -1
 
   memset(sc.TopNzY, 0, MbW * 4);
   memset(sc.TopNzCb, 0, MbW * 2);
@@ -1359,7 +1473,7 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
   }
 
   uint8_t qp = Qp;
-  if (qp < 24) qp = 24;
+  if (qp < 22) qp = 22;
   if (qp > 42) qp = 42;
   uint16_t refresh_row = (uint16_t)(FrameNum % MbH);
 
@@ -1400,7 +1514,9 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
     bw_put(&bw1, 0, 1);
   }
   bw_put_se(&bw1, (int32_t)qp - 26);
-  bw_put_ue(&bw1, 1);
+  bw_put_ue(&bw1, 2);                        // disable_deblocking_filter_idc = 2 (decoder GPU deblocks within slice!)
+  bw_put_se(&bw1, -1);                       // slice_alpha_c0_offset_div2 = -1
+  bw_put_se(&bw1, -1);                       // slice_beta_offset_div2 = -1
 
   memset(sc1.TopNzY, 0, MbW * 4);
   memset(sc1.TopNzCb, 0, MbW * 2);
@@ -1777,11 +1893,11 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
   if (is_idr) {
     IdrPicId++;
     if (out_pos > idr_hi && Qp < 40) Qp += 2;
-    else if (out_pos < idr_lo && Qp > 25) Qp -= 1;
+    else if (out_pos < idr_lo && Qp > 22) Qp -= 1;
   } else {
     if (out_pos > p_hi * 2U && Qp < 40) Qp += 2;
     else if (out_pos > p_hi && Qp < 40) Qp += 1;
-    else if (out_pos < p_lo && Qp > 25) Qp -= 1;
+    else if (out_pos < p_lo && Qp > 22) Qp -= 1;
   }
 
   FrameNum++;
