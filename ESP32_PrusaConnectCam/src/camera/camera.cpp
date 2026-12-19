@@ -476,6 +476,9 @@ void Camera::ReinitCameraModule() {
    @return none
 */
 void Camera::ProcessReinitRequest() {
+  if (true == WebRtcYuvMode) {
+    return;  // Defer camera reinit while WebRTC owns the sensor; StopWebRtcYuv() applies updated TFrameSize
+  }
   if (true == ReinitRequest) {
     ReinitRequest = false;
     log->AddEvent(LogLevel_Info, F("Reinit camera module, new frame size or photo quality"));
@@ -1698,10 +1701,53 @@ bool Camera::StartWebRtcYuv(uint16_t width, uint16_t height) {
   return true;
 }
 
+bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality) {
+  xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
+  CameraCaptureSuccess = false;
+  ReturnFrameBufferToDriver();
+  esp_camera_deinit();
+  FrameBufferHeld = false;
+  delay(50);
+
+  camera_config_t jpg_cfg = CameraConfig;
+  jpg_cfg.xclk_freq_hz = 20000000;
+  jpg_cfg.pixel_format = PIXFORMAT_JPEG;
+  jpg_cfg.frame_size = fs;
+  jpg_cfg.jpeg_quality = jpeg_quality;
+  jpg_cfg.fb_count = 3;
+  jpg_cfg.grab_mode = CAMERA_GRAB_LATEST;
+  jpg_cfg.fb_location = CAMERA_FB_IN_PSRAM;
+  if (true == MegaCcmSensor) {
+    jpg_cfg.jpeg_buffer_size = resolution[fs].width * resolution[fs].height;
+  }
+
+  esp_err_t err = esp_camera_init(&jpg_cfg);
+  if (err != ESP_OK) {
+    log->AddEvent(LogLevel_Error, F("WebRTC JPEG camera init failed: "), String(err, HEX));
+    InitCameraModule();
+    ApplyCameraCfg();
+    WebRtcYuvMode = false;
+    xSemaphoreGive(frameBufferSemaphore);
+    return false;
+  }
+
+  if (true == MegaCcmSensor) {
+    framesize_t saved_fs = TFrameSize;
+    TFrameSize = fs;
+    MegaCcmSetup();
+    TFrameSize = saved_fs;
+  }
+  ApplyCameraCfg();
+  WebRtcYuvMode = true;
+  xSemaphoreGive(frameBufferSemaphore);
+  return true;
+}
+
 void Camera::StopWebRtcYuv() {
   xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
   if (true == WebRtcYuvMode) {
     WebRtcYuvMode = false;
+    ReinitRequest = false;
     esp_camera_deinit();
     FrameBufferHeld = false;
     delay(50);

@@ -10,6 +10,7 @@
 #include "webrtc_dtls.h"
 #include "webrtc_srtp.h"
 #include "h264_enc_pie.h"
+#include "h264_jpeg_enc.h"
 
 typedef bool (*WebRtcSendOfferFn)(const char *req_id, const char *sdp_str, void *ctx);
 
@@ -70,14 +71,20 @@ private:
   WebRtcDtls Dtls;
   WebRtcSrtp Srtp;
   H264PieEncoder Encoder;
+  H264JpegDctEncoder JpegEncoder;
   bool SrtpStarted;
   bool ForceIdr;
   bool YuvStarted;
+  bool UseJpegDct;
+  uint16_t StreamW;
+  uint16_t StreamH;
+  uint8_t ActiveCfgFrameSize;
 
   uint32_t FrameIdx;
   uint32_t LastFrameMs;
   uint32_t LastStunCheckMs;
   uint8_t *FrameBuf;
+  size_t FrameBufCap;
 
   int FindRemoteCandidate(const struct sockaddr_in *from) const;
 

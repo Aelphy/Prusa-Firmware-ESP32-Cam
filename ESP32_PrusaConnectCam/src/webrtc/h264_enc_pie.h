@@ -16,6 +16,75 @@ struct H264PieStats {
   bool     is_idr;
 };
 
+struct H264BitWriter {
+  uint8_t *buf;
+  size_t   cap;
+  size_t   byte_pos;
+  uint64_t bit_buf;
+  int      bit_cnt;
+  bool     overflow;
+};
+
+static inline void bw_init(H264BitWriter *bw, uint8_t *buf, size_t cap) {
+  bw->buf = buf;
+  bw->cap = cap;
+  bw->byte_pos = 0;
+  bw->bit_buf = 0;
+  bw->bit_cnt = 0;
+  bw->overflow = false;
+}
+
+static inline void bw_flush_bytes(H264BitWriter *bw) {
+  while (bw->bit_cnt >= 8) {
+    bw->bit_cnt -= 8;
+    uint8_t b = (uint8_t)((bw->bit_buf >> bw->bit_cnt) & 0xFFULL);
+    if (bw->byte_pos < bw->cap) {
+      bw->buf[bw->byte_pos++] = b;
+    } else {
+      bw->overflow = true;
+    }
+  }
+}
+
+static inline void bw_put(H264BitWriter *bw, uint32_t val, int nbits) {
+  if (nbits <= 0) return;
+  uint64_t mask = (nbits >= 32) ? 0xFFFFFFFFULL : ((1ULL << nbits) - 1ULL);
+  bw->bit_buf = (bw->bit_buf << nbits) | ((uint64_t)val & mask);
+  bw->bit_cnt += nbits;
+  if (bw->bit_cnt >= 32) {
+    bw_flush_bytes(bw);
+  }
+}
+
+static inline void bw_put_ue(H264BitWriter *bw, uint32_t v) {
+  uint32_t code = v + 1;
+  int bits = 31 - __builtin_clz(code);
+  if (bits > 0) bw_put(bw, 0, bits);
+  bw_put(bw, code, bits + 1);
+}
+
+static inline void bw_put_se(H264BitWriter *bw, int32_t v) {
+  uint32_t u = (v <= 0) ? (uint32_t)(-2 * v) : (uint32_t)(2 * v - 1);
+  bw_put_ue(bw, u);
+}
+
+static inline size_t bw_finish_rbsp(H264BitWriter *bw) {
+  bw_put(bw, 1, 1);
+  int rem = bw->bit_cnt & 7;
+  if (rem != 0) {
+    bw_put(bw, 0, 8 - rem);
+  }
+  bw_flush_bytes(bw);
+  return bw->overflow ? 0 : bw->byte_pos;
+}
+
+size_t H264WriteAnnexB(uint8_t *dst, size_t dst_cap, uint8_t nal_hdr,
+                       const uint8_t *rbsp, size_t rbsp_len);
+size_t H264WriteSpsPpsExt(uint8_t *out_buf, size_t out_cap,
+                          uint16_t mb_w, uint16_t mb_h,
+                          uint8_t level_idc, uint16_t crop_bottom_px);
+void H264EncodeCavlcBlock(H264BitWriter *bw, const int16_t *coeffs, int max_num_coeff, int nC);
+
 struct H264SliceCtx {
   // 16-byte aligned internal SRAM (or PSRAM fallback) strip buffers for PIE SIMD
   uint8_t *StripY;

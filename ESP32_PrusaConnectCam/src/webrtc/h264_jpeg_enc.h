@@ -1,0 +1,147 @@
+#pragma once
+
+#include <Arduino.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+
+#include "h264_enc_pie.h"
+
+// Persistent 20-byte reconstructed border sums per 16x16 macroblock for zero-drift
+// I_16x16_DC and Chroma_8x8_DC prediction without storing a multi-MB pixel reference frame.
+struct H264MbBorderState {
+  uint16_t bot_y_sum;
+  uint16_t right_y_sum;
+  uint16_t bot_cb_s0, bot_cb_s1;
+  uint16_t right_cb_s2, right_cb_s3;
+  uint16_t bot_cr_s0, bot_cr_s1;
+  uint16_t right_cr_s2, right_cr_s3;
+};
+
+// 96-byte (16-byte aligned) Parseval DCT-domain temporal signature per 16x16 macroblock:
+// 4 Luma 8x8 blocks x 8 int16 (z=0..6 + HF L1 sum) = 64 B
+// 4 Chroma 8x8 blocks x 4 int16 (z=0..2 + HF L1 sum) = 32 B
+struct alignas(16) H264MbDctSig {
+  int16_t y_sig[4][8];
+  int16_t c_sig[4][4];
+};
+
+// Compact 52-byte per-MCU top-row metadata so all 5 top-row arrays fit in <=15 KB internal L1 SRAM blocks
+struct TopHalfMeta {
+  int16_t y0_sig[8];
+  int16_t y1_sig[8];
+  int16_t cb_sig[4];
+  int16_t cr_sig[4];
+  uint8_t y0_rmask;
+  uint8_t y1_rmask;
+  uint8_t cb_rmask;
+  uint8_t cr_rmask;
+};
+
+// Decoded dequantized DCT blocks for one 16x8 bottom MCU (YUV422) in internal SRAM
+struct alignas(16) JpegHalfMbDct {
+  int16_t y0[64];
+  int16_t y1[64];
+  int16_t cb[64];
+  int16_t cr[64];
+  int16_t y0_sig[8];
+  int16_t y1_sig[8];
+  int16_t cb_sig[4];
+  int16_t cr_sig[4];
+  uint8_t y0_rmask;
+  uint8_t y1_rmask;
+  uint8_t cb_rmask;
+  uint8_t cr_rmask;
+};
+
+// Full 16x16 macroblock dequantized DCT payload for Slice 0 Core-0 queue
+struct JpegFullMbDct {
+  int16_t y[4][64];   // Y00, Y01, Y10, Y11
+  int16_t cb[2][64];  // Cb_top, Cb_bot (or Cb full in 4:2:0)
+  int16_t cr[2][64];  // Cr_top, Cr_bot (or Cr full in 4:2:0)
+  uint8_t y_rmask[4];
+  uint8_t cb_rmask[2];
+  uint8_t cr_rmask[2];
+};
+
+struct H264JpegSliceCtx {
+  uint8_t *TopNzY;    // MbW * 4
+  uint8_t *TopNzCb;   // MbW * 2
+  uint8_t *TopNzCr;   // MbW * 2
+  uint8_t  LeftNzY[4];
+  uint8_t  LeftNzCb[2];
+  uint8_t  LeftNzCr[2];
+
+  uint8_t *RbspBuf;
+  size_t   RbspCap;
+  size_t   RbspLen;
+  uint16_t SkippedMbs;
+};
+
+struct JpegParseCtx;
+
+class H264JpegDctEncoder {
+public:
+  H264JpegDctEncoder();
+  ~H264JpegDctEncoder();
+
+  bool Init(uint16_t width, uint16_t height);
+  void Free();
+
+  // Transcodes one hardware JPEG frame (YUV422 or YUV420) directly in the DCT domain
+  // into 2-slice Constrained Baseline H.264 Annex-B across Core 1 + Core 0 without pixel unpacking.
+  size_t EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
+                         uint8_t *out_buf, size_t out_cap,
+                         bool force_idr, H264PieStats *stats);
+
+  void WorkerLoop();
+  bool IsAllInternalSram() const { return AllSram; }
+
+private:
+  uint16_t Width;
+  uint16_t Height;
+  uint16_t CodedHeight;
+  uint16_t CropBottom;
+  uint16_t MbW;
+  uint16_t MbH;
+  uint16_t MidMbY;
+  uint8_t  LevelIdc;
+  uint32_t FrameNum;
+  uint32_t IdrPicId;
+  uint8_t  Qp;
+  bool     Initialized;
+  bool     AllSram;
+
+  H264MbBorderState *Borders;     // MbW * MbH (20 B/MB in PSRAM)
+  H264MbDctSig      *DctSigs;     // MbW * MbH (96 B/MB, 16-byte aligned in PSRAM)
+  int16_t          (*TopY0)[64];  // <= 15.0 KB internal L1 SRAM
+  int16_t          (*TopY1)[64];  // <= 15.0 KB internal L1 SRAM
+  int16_t          (*TopCb)[64];  // <= 15.0 KB internal L1 SRAM
+  int16_t          (*TopCr)[64];  // <= 15.0 KB internal L1 SRAM
+  TopHalfMeta       *TopMeta;     // <=  6.1 KB internal L1 SRAM
+  JpegHalfMbDct     *BotHalf;     // 576 B scratch bottom MCU in internal L1 SRAM
+  JpegParseCtx      *Jctx;        // 6.2 KB LUT Huffman context in fast internal SRAM (off stack!)
+  JpegFullMbDct     *LocalMb;     // Scratch MB in internal SRAM (off stack!)
+  JpegFullMbDct     *Slice0Mbs;   // MidMbY * MbW (PSRAM queue for Core 0 Slice 0)
+  uint8_t           *Slice0Skip;  // MidMbY * MbW (1 = P_SKIP, 0 = coded in Slice0Mbs)
+
+  H264JpegSliceCtx   Slices[2];
+
+  TaskHandle_t       WorkerTask;
+  SemaphoreHandle_t  WorkStartSem;
+  SemaphoreHandle_t  WorkDoneSem;
+  volatile bool      WorkerExit;
+  volatile uint16_t  Slice0RowsReady;
+  volatile bool      JobAbort;
+  bool               JobIsIdr;
+  bool               JobIs420;
+  uint8_t            JobQp;
+
+  void EncodeSlice0Worker();
+  void EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uint16_t mby_start,
+                     const JpegFullMbDct &mb, bool is_idr, bool is_420,
+                     uint8_t qp, H264BitWriter *bw);
+};

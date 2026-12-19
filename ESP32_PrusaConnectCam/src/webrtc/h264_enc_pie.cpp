@@ -232,70 +232,8 @@ static inline void PieCopy16x16Strided(const uint8_t *src, int src_stride, uint8
 // Fast Bitstream Writer + Emulation Prevention
 // ============================================================================
 
-struct H264BitWriter {
-  uint8_t *buf;
-  size_t   cap;
-  size_t   byte_pos;
-  uint64_t bit_buf;
-  int      bit_cnt;
-  bool     overflow;
-};
-
-static inline void bw_init(H264BitWriter *bw, uint8_t *buf, size_t cap) {
-  bw->buf = buf;
-  bw->cap = cap;
-  bw->byte_pos = 0;
-  bw->bit_buf = 0;
-  bw->bit_cnt = 0;
-  bw->overflow = false;
-}
-
-static inline void bw_flush_bytes(H264BitWriter *bw) {
-  while (bw->bit_cnt >= 8) {
-    bw->bit_cnt -= 8;
-    uint8_t b = (uint8_t)((bw->bit_buf >> bw->bit_cnt) & 0xFFULL);
-    if (bw->byte_pos < bw->cap) {
-      bw->buf[bw->byte_pos++] = b;
-    } else {
-      bw->overflow = true;
-    }
-  }
-}
-
-static inline void bw_put(H264BitWriter *bw, uint32_t val, int nbits) {
-  if (nbits <= 0) return;
-  uint64_t mask = (nbits >= 32) ? 0xFFFFFFFFULL : ((1ULL << nbits) - 1ULL);
-  bw->bit_buf = (bw->bit_buf << nbits) | ((uint64_t)val & mask);
-  bw->bit_cnt += nbits;
-  if (bw->bit_cnt >= 32) {
-    bw_flush_bytes(bw);
-  }
-}
-
-static inline void bw_put_ue(H264BitWriter *bw, uint32_t v) {
-  uint32_t code = v + 1;
-  int bits = 31 - __builtin_clz(code);
-  if (bits > 0) bw_put(bw, 0, bits);
-  bw_put(bw, code, bits + 1);
-}
-
-static inline void bw_put_se(H264BitWriter *bw, int32_t v) {
-  uint32_t u = (v <= 0) ? (uint32_t)(-2 * v) : (uint32_t)(2 * v - 1);
-  bw_put_ue(bw, u);
-}
-
-static size_t bw_finish_rbsp(H264BitWriter *bw) {
-  bw_put(bw, 1, 1);  // stop bit
-  int rem = bw->bit_cnt & 7;
-  if (rem != 0) {
-    bw_put(bw, 0, 8 - rem);
-  }
-  bw_flush_bytes(bw);
-  return bw->overflow ? 0 : bw->byte_pos;
-}
-
-static size_t WriteAnnexB(uint8_t *dst, size_t dst_cap, uint8_t nal_hdr,
-                          const uint8_t *rbsp, size_t rbsp_len) {
+size_t H264WriteAnnexB(uint8_t *dst, size_t dst_cap, uint8_t nal_hdr,
+                       const uint8_t *rbsp, size_t rbsp_len) {
   if (dst_cap < 5 || rbsp_len == 0) return 0;
   size_t p = 0;
   dst[p++] = 0x00; dst[p++] = 0x00; dst[p++] = 0x00; dst[p++] = 0x01;
@@ -313,6 +251,11 @@ static size_t WriteAnnexB(uint8_t *dst, size_t dst_cap, uint8_t nal_hdr,
     z = (b == 0) ? (z + 1) : 0;
   }
   return p;
+}
+
+static inline size_t WriteAnnexB(uint8_t *dst, size_t dst_cap, uint8_t nal_hdr,
+                                 const uint8_t *rbsp, size_t rbsp_len) {
+  return H264WriteAnnexB(dst, dst_cap, nal_hdr, rbsp, rbsp_len);
 }
 
 // ============================================================================
@@ -485,8 +428,8 @@ static const uint8_t kPosType[16] = {
 // CAVLC Residual Block Encoder (ITU-T H.264 §9.2)
 // ============================================================================
 
-static void __attribute__((noinline, optimize("O2")))
-EncodeCavlcBlock(H264BitWriter *bw, const int16_t *coeffs, int max_num_coeff, int nC) {
+void __attribute__((noinline, optimize("O2")))
+H264EncodeCavlcBlock(H264BitWriter *bw, const int16_t *coeffs, int max_num_coeff, int nC) {
   int total_coeff = 0;
   int last_nz = -1;
   int16_t nz_levels[16];
@@ -610,6 +553,10 @@ EncodeCavlcBlock(H264BitWriter *bw, const int16_t *coeffs, int max_num_coeff, in
     }
     zeros_left -= rb;
   }
+}
+
+static inline void EncodeCavlcBlock(H264BitWriter *bw, const int16_t *coeffs, int max_num_coeff, int nC) {
+  H264EncodeCavlcBlock(bw, coeffs, max_num_coeff, nC);
 }
 
 // ============================================================================
@@ -986,29 +933,39 @@ void H264PieEncoder::Free() {
   Initialized = false;
 }
 
-size_t H264PieEncoder::WriteSpsPps(uint8_t *out_buf, size_t out_cap) {
+size_t H264WriteSpsPpsExt(uint8_t *out_buf, size_t out_cap,
+                          uint16_t mb_w, uint16_t mb_h,
+                          uint8_t level_idc, uint16_t crop_bottom_px) {
   size_t pos = 0;
   uint8_t tmp[64];
   H264BitWriter bw;
 
-  // SPS: Constrained Baseline (profile 66, 0xE0, level 3.0)
+  // SPS: Constrained Baseline (profile 66, 0xE0)
   bw_init(&bw, tmp, sizeof(tmp));
   bw_put(&bw, 66, 8);
   bw_put(&bw, 0xE0, 8);
-  bw_put(&bw, 30, 8);
+  bw_put(&bw, level_idc, 8);
   bw_put_ue(&bw, 0);          // sps_id
   bw_put_ue(&bw, 4);          // log2_max_frame_num_minus4 = 4 -> 8-bit frame_num (0..255)
   bw_put_ue(&bw, 2);          // pic_order_cnt_type = 2
   bw_put_ue(&bw, 1);          // max_num_ref_frames = 1
   bw_put(&bw, 0, 1);          // gaps_in_frame_num_value_allowed_flag
-  bw_put_ue(&bw, MbW - 1);
-  bw_put_ue(&bw, MbH - 1);
+  bw_put_ue(&bw, mb_w - 1);
+  bw_put_ue(&bw, mb_h - 1);
   bw_put(&bw, 1, 1);          // frame_mbs_only_flag
   bw_put(&bw, 1, 1);          // direct_8x8_inference_flag
-  bw_put(&bw, 0, 1);          // frame_cropping_flag
+  if (crop_bottom_px > 0) {
+    bw_put(&bw, 1, 1);                    // frame_cropping_flag = 1
+    bw_put_ue(&bw, 0);                    // frame_crop_left_offset
+    bw_put_ue(&bw, 0);                    // frame_crop_right_offset
+    bw_put_ue(&bw, 0);                    // frame_crop_top_offset
+    bw_put_ue(&bw, crop_bottom_px / 2U);  // frame_crop_bottom_offset (CropUnitY = 2)
+  } else {
+    bw_put(&bw, 0, 1);                    // frame_cropping_flag = 0
+  }
   bw_put(&bw, 0, 1);          // vui_parameters_present_flag
   size_t len = bw_finish_rbsp(&bw);
-  size_t n = WriteAnnexB(out_buf + pos, out_cap - pos, 0x67, tmp, len);
+  size_t n = H264WriteAnnexB(out_buf + pos, out_cap - pos, 0x67, tmp, len);
   if (n == 0) return 0;
   pos += n;
 
@@ -1030,11 +987,15 @@ size_t H264PieEncoder::WriteSpsPps(uint8_t *out_buf, size_t out_cap) {
   bw_put(&bw, 0, 1);          // constrained_intra_pred_flag
   bw_put(&bw, 0, 1);          // redundant_pic_cnt_present_flag
   len = bw_finish_rbsp(&bw);
-  n = WriteAnnexB(out_buf + pos, out_cap - pos, 0x68, tmp, len);
+  n = H264WriteAnnexB(out_buf + pos, out_cap - pos, 0x68, tmp, len);
   if (n == 0) return 0;
   pos += n;
 
   return pos;
+}
+
+size_t H264PieEncoder::WriteSpsPps(uint8_t *out_buf, size_t out_cap) {
+  return H264WriteSpsPpsExt(out_buf, out_cap, MbW, MbH, 30, 0);
 }
 
 void __attribute__((optimize("O2")))

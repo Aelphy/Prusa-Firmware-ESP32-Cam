@@ -1,0 +1,1536 @@
+#include "h264_jpeg_enc.h"
+
+#include <string.h>
+#include <stdlib.h>
+#include <esp_heap_caps.h>
+
+// ============================================================================
+// JPEG Standard Tables & Fast 9-Bit LUT Huffman Bitstream Parser
+// ============================================================================
+
+static const uint8_t kJpegZigZag[64] = {
+   0,  1,  8, 16,  9,  2,  3, 10,
+  17, 24, 32, 25, 18, 11,  4,  5,
+  12, 19, 26, 33, 40, 48, 41, 34,
+  27, 20, 13,  6,  7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36,
+  29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46,
+  53, 60, 61, 54, 47, 55, 62, 63
+};
+
+// ITU-T T.81 Annex K fallback standard Huffman tables (if sensor omits DHT)
+static const uint8_t kStdDcLumaBits[17] = { 0,0,1,5,1,1,1,1,1,0,0,0,0,0,0,0,0 };
+static const uint8_t kStdDcLumaVal[12]  = { 0,1,2,3,4,5,6,7,8,9,10,11 };
+static const uint8_t kStdDcChromaBits[17] = { 0,0,3,1,1,1,1,1,1,1,1,0,0,0,0,0,0 };
+static const uint8_t kStdDcChromaVal[12]  = { 0,1,2,3,4,5,6,7,8,9,10,11 };
+static const uint8_t kStdAcLumaBits[17] = { 0,0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,0x7d };
+static const uint8_t kStdAcLumaVal[162] = {
+  0x01,0x02,0x03,0x00,0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,
+  0x22,0x71,0x14,0x32,0x81,0x91,0xa1,0x08,0x23,0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,
+  0x24,0x33,0x62,0x72,0x82,0x09,0x0a,0x16,0x17,0x18,0x19,0x1a,0x25,0x26,0x27,0x28,
+  0x29,0x2a,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,
+  0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,
+  0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x83,0x84,0x85,0x86,0x87,0x88,0x89,
+  0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+  0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,
+  0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,
+  0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+  0xf9,0xfa
+};
+static const uint8_t kStdAcChromaBits[17] = { 0,0,2,1,2,4,4,3,4,7,5,4,4,0,1,2,0x77 };
+static const uint8_t kStdAcChromaVal[162] = {
+  0x00,0x01,0x02,0x03,0x11,0x04,0x05,0x21,0x31,0x06,0x12,0x41,0x51,0x07,0x61,0x71,
+  0x13,0x22,0x32,0x81,0x08,0x14,0x42,0x91,0xa1,0xb1,0xc1,0x09,0x23,0x33,0x52,0xf0,
+  0x15,0x62,0x72,0xd1,0x0a,0x16,0x24,0x34,0xe1,0x25,0xf1,0x17,0x18,0x19,0x1a,0x26,
+  0x27,0x28,0x29,0x2a,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,
+  0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,
+  0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x82,0x83,0x84,0x85,0x86,0x87,
+  0x88,0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,
+  0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,
+  0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,
+  0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+  0xf9,0xfa
+};
+
+struct JpegHuffLut {
+  uint16_t lut9[512];     // (len << 8) | sym for len <= 9
+  int32_t  maxcode[18];
+  int32_t  valoffset[18];
+  uint8_t  huffval[256];
+};
+
+struct JpegParseCtx {
+  uint16_t    qtab[4][64];
+  JpegHuffLut huff[4];    // 0: DC0, 1: DC1, 2: AC0, 3: AC1
+  bool        has_huff[4];
+  uint16_t    width;
+  uint16_t    height;
+  uint16_t    restart_interval;
+  bool        is_420;     // false = YUV422 (2x1), true = YUV420 (2x2)
+  uint8_t     comp_id[3];
+  uint8_t     comp_qt[3];
+  uint8_t     comp_dc[3];
+  uint8_t     comp_ac[3];
+  const uint8_t *scan_ptr;
+  const uint8_t *scan_end;
+};
+
+struct JpegBitReader {
+  const uint8_t *ptr;
+  const uint8_t *end;
+  uint64_t       bit_buf;
+  int            bit_cnt;
+  bool           marker_hit;
+};
+
+static void BuildHuffLut(JpegHuffLut *h, const uint8_t bits1_16[17], const uint8_t *vals, int total_vals) {
+  memset(h->lut9, 0, sizeof(h->lut9));
+  if (total_vals > 256) total_vals = 256;
+  memcpy(h->huffval, vals, total_vals);
+
+  int p = 0;
+  uint32_t code = 0;
+  for (int l = 1; l <= 16; l++) {
+    int cnt = bits1_16[l];
+    if (cnt == 0) {
+      h->maxcode[l] = -1;
+      h->valoffset[l] = 0;
+    } else {
+      h->valoffset[l] = p - (int32_t)code;
+      for (int i = 0; i < cnt && p < total_vals; i++) {
+        uint8_t sym = h->huffval[p++];
+        if (l <= 9) {
+          uint32_t prefix = code << (9 - l);
+          uint32_t fill = 1U << (9 - l);
+          uint16_t entry = (uint16_t)((l << 8) | sym);
+          for (uint32_t f = 0; f < fill; f++) {
+            h->lut9[prefix | f] = entry;
+          }
+        }
+        code++;
+      }
+      h->maxcode[l] = (int32_t)(code - 1);
+    }
+    code <<= 1;
+  }
+  h->maxcode[17] = 0x7FFFFFFF;
+}
+
+static bool ParseJpegHeaders(const uint8_t *buf, size_t len, JpegParseCtx *ctx) {
+  if (!buf || len < 64) return false;
+  memset(ctx, 0, sizeof(*ctx));
+
+  // Locate SOI (0xFF 0xD8)
+  size_t pos = 0;
+  bool found_soi = false;
+  while (pos + 1 < len) {
+    if (buf[pos] == 0xFF && buf[pos + 1] == 0xD8) {
+      pos += 2;
+      found_soi = true;
+      break;
+    }
+    pos++;
+  }
+  if (!found_soi) return false;
+
+  bool got_sof = false, got_sos = false;
+  while (pos + 1 < len) {
+    if (buf[pos] != 0xFF) { pos++; continue; }
+    while (pos + 1 < len && buf[pos + 1] == 0xFF) pos++;
+    if (pos + 1 >= len) break;
+    uint8_t m = buf[pos + 1];
+    pos += 2;
+    if (m == 0xD8 || m == 0x00 || (m >= 0xD0 && m <= 0xD7)) continue;
+    if (m == 0xD9) break;
+    if (pos + 2 > len) return false;
+    uint16_t seg_len = ((uint16_t)buf[pos] << 8) | buf[pos + 1];
+    if (seg_len < 2 || pos + seg_len > len) return false;
+    const uint8_t *seg = buf + pos + 2;
+    size_t pay_len = seg_len - 2;
+
+    if (m == 0xDB) {  // DQT
+      size_t off = 0;
+      while (off < pay_len) {
+        uint8_t pq_tq = seg[off++];
+        uint8_t pq = pq_tq >> 4;
+        uint8_t tq = pq_tq & 0x0F;
+        if (tq >= 4) return false;
+        if (pq == 0) {
+          if (off + 64 > pay_len) return false;
+          for (int k = 0; k < 64; k++) ctx->qtab[tq][k] = seg[off + k];
+          off += 64;
+        } else {
+          if (off + 128 > pay_len) return false;
+          for (int k = 0; k < 64; k++) ctx->qtab[tq][k] = ((uint16_t)seg[off + 2*k] << 8) | seg[off + 2*k + 1];
+          off += 128;
+        }
+      }
+    } else if (m == 0xC4) {  // DHT
+      size_t off = 0;
+      while (off + 17 <= pay_len) {
+        uint8_t tc_th = seg[off++];
+        uint8_t tc = (tc_th >> 4) & 1;
+        uint8_t th = tc_th & 1;
+        uint8_t bits[17];
+        bits[0] = 0;
+        int total = 0;
+        for (int l = 1; l <= 16; l++) {
+          bits[l] = seg[off++];
+          total += bits[l];
+        }
+        if (off + (size_t)total > pay_len || total > 256) return false;
+        int hidx = tc * 2 + th;
+        BuildHuffLut(&ctx->huff[hidx], bits, seg + off, total);
+        ctx->has_huff[hidx] = true;
+        off += (size_t)total;
+      }
+    } else if (m == 0xDD) {  // DRI
+      if (pay_len >= 2) {
+        ctx->restart_interval = ((uint16_t)seg[0] << 8) | seg[1];
+      }
+    } else if (m == 0xC0) {  // SOF0 (Baseline DCT)
+      if (pay_len < 15 || seg[0] != 8 || seg[5] != 3) return false;
+      ctx->height = ((uint16_t)seg[1] << 8) | seg[2];
+      ctx->width  = ((uint16_t)seg[3] << 8) | seg[4];
+      uint8_t hv0 = seg[7], hv1 = seg[10], hv2 = seg[13];
+      if (hv1 != 0x11 || hv2 != 0x11) return false;
+      if (hv0 == 0x21) {
+        ctx->is_420 = false;  // YUV422 (2x1)
+      } else if (hv0 == 0x22) {
+        ctx->is_420 = true;   // YUV420 (2x2)
+      } else {
+        return false;
+      }
+      for (int c = 0; c < 3; c++) {
+        ctx->comp_id[c] = seg[6 + c * 3];
+        ctx->comp_qt[c] = seg[8 + c * 3] & 3;
+      }
+      got_sof = true;
+    } else if (m == 0xDA) {  // SOS
+      if (pay_len < 8 || seg[0] != 3) return false;
+      for (int s = 0; s < 3; s++) {
+        uint8_t cid = seg[1 + s * 2];
+        uint8_t td_ta = seg[2 + s * 2];
+        for (int c = 0; c < 3; c++) {
+          if (ctx->comp_id[c] == cid) {
+            ctx->comp_dc[c] = ((td_ta >> 4) & 1);
+            ctx->comp_ac[c] = 2 + (td_ta & 1);
+          }
+        }
+      }
+      ctx->scan_ptr = buf + pos + seg_len;
+      ctx->scan_end = buf + len;
+      got_sos = true;
+      break;
+    }
+    pos += seg_len;
+  }
+
+  if (!got_sof || !got_sos) return false;
+
+  // Populate standard Annex-K tables if omitted by sensor
+  if (!ctx->has_huff[0]) BuildHuffLut(&ctx->huff[0], kStdDcLumaBits,   kStdDcLumaVal,   12);
+  if (!ctx->has_huff[1]) BuildHuffLut(&ctx->huff[1], kStdDcChromaBits, kStdDcChromaVal, 12);
+  if (!ctx->has_huff[2]) BuildHuffLut(&ctx->huff[2], kStdAcLumaBits,   kStdAcLumaVal,   162);
+  if (!ctx->has_huff[3]) BuildHuffLut(&ctx->huff[3], kStdAcChromaBits, kStdAcChromaVal, 162);
+  return true;
+}
+
+static void __attribute__((noinline, optimize("O2")))
+JpegFillBits(JpegBitReader &br) {
+  // Fast 32-bit burst load when next 4 bytes contain no 0xFF marker/stuffing byte
+  if (__builtin_expect(!br.marker_hit && br.bit_cnt <= 31 && (br.end - br.ptr) >= 4, 1)) {
+    const uint8_t *p = br.ptr;
+    if (__builtin_expect(p[0] != 0xFF && p[1] != 0xFF && p[2] != 0xFF && p[3] != 0xFF, 1)) {
+      uint32_t w = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                   ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
+      br.ptr = p + 4;
+      br.bit_buf = (br.bit_buf << 32) | (uint64_t)w;
+      br.bit_cnt += 32;
+      if (br.bit_cnt >= 48) return;
+    }
+  }
+
+  while (br.bit_cnt <= 48) {
+    if (__builtin_expect(!br.marker_hit && br.ptr < br.end, 1)) {
+      uint8_t b = *br.ptr++;
+      if (__builtin_expect(b != 0xFF, 1)) {
+        br.bit_buf = (br.bit_buf << 8) | b;
+        br.bit_cnt += 8;
+        continue;
+      }
+      while (br.ptr < br.end && *br.ptr == 0xFF) br.ptr++;
+      if (br.ptr >= br.end) {
+        br.marker_hit = true;
+      } else if (*br.ptr == 0x00) {
+        br.ptr++;
+        br.bit_buf = (br.bit_buf << 8) | 0xFFULL;
+        br.bit_cnt += 8;
+        continue;
+      } else {
+        br.ptr--;  // Point back to 0xFF marker byte
+        br.marker_hit = true;
+      }
+    }
+    br.bit_buf <<= 8;
+    br.bit_cnt += 8;
+  }
+}
+
+static inline uint8_t __attribute__((always_inline))
+JpegDecodeHuff(JpegBitReader &br, const JpegHuffLut *h) {
+  if (__builtin_expect(br.bit_cnt < 32, 0)) JpegFillBits(br);
+  uint32_t peek9 = (uint32_t)(br.bit_buf >> (br.bit_cnt - 9)) & 0x1FFU;
+  uint16_t e = h->lut9[peek9];
+  if (__builtin_expect(e != 0, 1)) {
+    br.bit_cnt -= (e >> 8);
+    return (uint8_t)(e & 0xFF);
+  }
+  int l = 10;
+  int32_t code = (int32_t)((br.bit_buf >> (br.bit_cnt - 10)) & 0x3FFU);
+  while (l < 16 && code > h->maxcode[l]) {
+    l++;
+    code = (code << 1) | (int32_t)((br.bit_buf >> (br.bit_cnt - l)) & 1U);
+  }
+  br.bit_cnt -= l;
+  int idx = code + h->valoffset[l];
+  return h->huffval[(uint32_t)idx & 0xFFU];
+}
+
+// Always called immediately after JpegDecodeHuff (which leaves >= 16 bits in bit_buf, and s <= 15)
+static inline int32_t __attribute__((always_inline))
+JpegReceiveExtend(JpegBitReader &br, int s) {
+  int32_t v = (int32_t)((br.bit_buf >> (br.bit_cnt - s)) & ((1U << s) - 1U));
+  br.bit_cnt -= s;
+  if (v < (1 << (s - 1))) {
+    v -= (1 << s) - 1;
+  }
+  return v;
+}
+
+static uint8_t __attribute__((optimize("O2")))
+DecodeLumaBlock8x8(JpegBitReader &br, const JpegHuffLut *dc_h, const JpegHuffLut *ac_h,
+                   const uint16_t qtab[64], int32_t &dc_pred,
+                   int16_t coef[64], int16_t sig8[8]) {
+  memset(coef, 0, 16);
+  memset(sig8, 0, 16);
+
+  uint8_t s = JpegDecodeHuff(br, dc_h) & 0x0F;
+  int32_t diff = (s > 0) ? JpegReceiveExtend(br, s) : 0;
+  dc_pred += diff;
+  int16_t dq0 = (int16_t)(dc_pred * (int32_t)qtab[0]);
+  coef[0] = dq0;
+  sig8[0] = dq0;
+  uint8_t init_mask = 0x01U;
+  uint8_t nz_rmask = (dq0 != 0) ? 0x01U : 0x00U;
+
+  for (int k = 1; k < 64; k++) {
+    uint8_t rs = JpegDecodeHuff(br, ac_h);
+    int r = rs >> 4;
+    int sz = rs & 0x0F;
+    if (sz == 0) {
+      if (r == 15) { k += 15; continue; }
+      break;
+    }
+    k += r;
+    if (k >= 64) break;
+    int32_t v = JpegReceiveExtend(br, sz);
+    int16_t dq = (int16_t)(v * (int32_t)qtab[k]);
+    uint8_t pos = kJpegZigZag[k];
+    uint8_t rbit = (uint8_t)(1U << (pos >> 3));
+    if (!(init_mask & rbit)) {
+      memset(coef + (pos & 0x38U), 0, 16);
+      init_mask |= rbit;
+    }
+    coef[pos] = dq;
+    nz_rmask |= rbit;
+    if (k < 8) {
+      sig8[k] = dq;
+    }
+  }
+  return nz_rmask;
+}
+
+static uint8_t __attribute__((optimize("O2")))
+DecodeChromaBlock8x8(JpegBitReader &br, const JpegHuffLut *dc_h, const JpegHuffLut *ac_h,
+                     const uint16_t qtab[64], int32_t &dc_pred,
+                     int16_t coef[64], int16_t sig4[4]) {
+  memset(coef, 0, 16);
+  memset(sig4, 0, 8);
+
+  uint8_t s = JpegDecodeHuff(br, dc_h) & 0x0F;
+  int32_t diff = (s > 0) ? JpegReceiveExtend(br, s) : 0;
+  dc_pred += diff;
+  int16_t dq0 = (int16_t)(dc_pred * (int32_t)qtab[0]);
+  coef[0] = dq0;
+  sig4[0] = dq0;
+  uint8_t init_mask = 0x01U;
+  uint8_t nz_rmask = (dq0 != 0) ? 0x01U : 0x00U;
+
+  for (int k = 1; k < 64; k++) {
+    uint8_t rs = JpegDecodeHuff(br, ac_h);
+    int r = rs >> 4;
+    int sz = rs & 0x0F;
+    if (sz == 0) {
+      if (r == 15) { k += 15; continue; }
+      break;
+    }
+    k += r;
+    if (k >= 64) break;
+    int32_t v = JpegReceiveExtend(br, sz);
+    int16_t dq = (int16_t)(v * (int32_t)qtab[k]);
+    uint8_t pos = kJpegZigZag[k];
+    uint8_t rbit = (uint8_t)(1U << (pos >> 3));
+    if (!(init_mask & rbit)) {
+      memset(coef + (pos & 0x38U), 0, 16);
+      init_mask |= rbit;
+    }
+    coef[pos] = dq;
+    nz_rmask |= rbit;
+    if (k < 4) {
+      sig4[k] = dq;
+    }
+  }
+  return nz_rmask;
+}
+
+static inline void JpegHandleRestart(JpegBitReader &br, int32_t dc_pred[3]) {
+  br.bit_buf = 0;
+  br.bit_cnt = 0;
+  br.marker_hit = false;
+  while (br.ptr < br.end && *br.ptr != 0xFF) br.ptr++;
+  while (br.ptr < br.end && *br.ptr == 0xFF) br.ptr++;
+  if (br.ptr < br.end && *br.ptr >= 0xD0 && *br.ptr <= 0xD7) {
+    br.ptr++;
+  }
+  dc_pred[0] = dc_pred[1] = dc_pred[2] = 0;
+}
+
+// ============================================================================
+// Compressed-Domain Q12 Fused 8x8 JPEG DCT -> Four 4x4 H.264 Blocks
+// ============================================================================
+
+static void __attribute__((optimize("O2")))
+FusedLuma8x8To4x4x4(const int16_t coef[64], uint8_t rmask, int32_t out4[2][2][16]) {
+  if (rmask == 0) {
+    memset(out4, 0, 2 * 2 * 16 * sizeof(int32_t));
+    return;
+  }
+
+  int32_t T[8][8];
+  for (int u = 0; u < 8; u++) {
+    if (!(rmask & (1U << u))) continue;
+    const int16_t *v = coef + u * 8;
+    int32_t v0 = v[0], v1 = v[1], v2 = v[2], v3 = v[3];
+    int32_t v4 = v[4], v5 = v[5], v6 = v[6], v7 = v[7];
+
+    int32_t e0 = 5793 * v0;
+    int32_t o0 = 5249 * v1 - 1843 * v3 + 1232 * v5 - 1044 * v7;
+    int32_t e1 = 9136 * v2 -  649 * v6;
+    int32_t o1 = 3783 * v1 + 7290 * v3 - 3538 * v5 + 1976 * v7;
+    int32_t e2 = 5793 * v4;
+    int32_t o2 = -432 * v1 + 2973 * v3 + 4450 * v5 - 2174 * v7;
+    int32_t e3 =  649 * v2 + 9136 * v6;
+    int32_t o3 =  479 * v1 -  378 * v3 + 4251 * v5 + 8090 * v7;
+
+    T[u][0] = (e0 + o0 + 128) >> 8;  T[u][4] = (e0 - o0 + 128) >> 8;
+    T[u][1] = (o1 + e1 + 128) >> 8;  T[u][5] = (o1 - e1 + 128) >> 8;
+    T[u][2] = (e2 + o2 + 128) >> 8;  T[u][6] = (e2 - o2 + 128) >> 8;
+    T[u][3] = (o3 + e3 + 128) >> 8;  T[u][7] = (o3 - e3 + 128) >> 8;
+  }
+
+  // Fast DC/horizontal-only row-0 shortcut (>50% of real blocks!)
+  if (rmask == 0x01U) {
+    memset(out4, 0, 2 * 2 * 16 * sizeof(int32_t));
+    for (int col = 0; col < 8; col++) {
+      int sx = col >> 2, cx = col & 3;
+      int32_t w = (5793 * T[0][col] + 32768) >> 16;
+      out4[0][sx][cx] = w;
+      out4[1][sx][cx] = w;
+    }
+    return;
+  }
+
+  for (int u = 0; u < 8; u++) {
+    if (!(rmask & (1U << u))) memset(T[u], 0, sizeof(T[u]));
+  }
+
+  for (int col = 0; col < 8; col++) {
+    int sx = col >> 2, cx = col & 3;
+    int32_t t0 = T[0][col], t1 = T[1][col], t2 = T[2][col], t3 = T[3][col];
+    int32_t t4 = T[4][col], t5 = T[5][col], t6 = T[6][col], t7 = T[7][col];
+
+    int32_t e0 = 5793 * t0;
+    int32_t o0 = 5249 * t1 - 1843 * t3 + 1232 * t5 - 1044 * t7;
+    int32_t e1 = 9136 * t2 -  649 * t6;
+    int32_t o1 = 3783 * t1 + 7290 * t3 - 3538 * t5 + 1976 * t7;
+    int32_t e2 = 5793 * t4;
+    int32_t o2 = -432 * t1 + 2973 * t3 + 4450 * t5 - 2174 * t7;
+    int32_t e3 =  649 * t2 + 9136 * t6;
+    int32_t o3 =  479 * t1 -  378 * t3 + 4251 * t5 + 8090 * t7;
+
+    out4[0][sx][0 * 4 + cx] = (e0 + o0 + 32768) >> 16;
+    out4[1][sx][0 * 4 + cx] = (e0 - o0 + 32768) >> 16;
+    out4[0][sx][1 * 4 + cx] = (o1 + e1 + 32768) >> 16;
+    out4[1][sx][1 * 4 + cx] = (o1 - e1 + 32768) >> 16;
+    out4[0][sx][2 * 4 + cx] = (e2 + o2 + 32768) >> 16;
+    out4[1][sx][2 * 4 + cx] = (e2 - o2 + 32768) >> 16;
+    out4[0][sx][3 * 4 + cx] = (o3 + e3 + 32768) >> 16;
+    out4[1][sx][3 * 4 + cx] = (o3 - e3 + 32768) >> 16;
+  }
+}
+
+// Fused 8x8 YUV422 Chroma DCT -> Two 4x4 YUV420 H.264 Blocks (2:1 vertical fold + H4)
+static void __attribute__((optimize("O2")))
+FusedChroma422To2x4x4(const int16_t coef[64], uint8_t rmask, int32_t out2[2][16]) {
+  if (rmask == 0) {
+    memset(out2, 0, 2 * 16 * sizeof(int32_t));
+    return;
+  }
+
+  int32_t T[8][8];
+  for (int u = 0; u < 8; u++) {
+    if (!(rmask & (1U << u))) continue;
+    const int16_t *v = coef + u * 8;
+    int32_t v0 = v[0], v1 = v[1], v2 = v[2], v3 = v[3];
+    int32_t v4 = v[4], v5 = v[5], v6 = v[6], v7 = v[7];
+
+    int32_t e0 = 5793 * v0;
+    int32_t o0 = 5249 * v1 - 1843 * v3 + 1232 * v5 - 1044 * v7;
+    int32_t e1 = 9136 * v2 -  649 * v6;
+    int32_t o1 = 3783 * v1 + 7290 * v3 - 3538 * v5 + 1976 * v7;
+    int32_t e2 = 5793 * v4;
+    int32_t o2 = -432 * v1 + 2973 * v3 + 4450 * v5 - 2174 * v7;
+    int32_t e3 =  649 * v2 + 9136 * v6;
+    int32_t o3 =  479 * v1 -  378 * v3 + 4251 * v5 + 8090 * v7;
+
+    T[u][0] = (e0 + o0 + 128) >> 8;  T[u][4] = (e0 - o0 + 128) >> 8;
+    T[u][1] = (o1 + e1 + 128) >> 8;  T[u][5] = (o1 - e1 + 128) >> 8;
+    T[u][2] = (e2 + o2 + 128) >> 8;  T[u][6] = (e2 - o2 + 128) >> 8;
+    T[u][3] = (o3 + e3 + 128) >> 8;  T[u][7] = (o3 - e3 + 128) >> 8;
+  }
+
+  if (rmask == 0x01U) {
+    memset(out2, 0, 2 * 16 * sizeof(int32_t));
+    for (int col = 0; col < 8; col++) {
+      out2[col >> 2][col & 3] = (5793 * T[0][col] + 32768) >> 16;
+    }
+    return;
+  }
+
+  for (int u = 0; u < 8; u++) {
+    if (!(rmask & (1U << u))) memset(T[u], 0, sizeof(T[u]));
+  }
+
+  for (int col = 0; col < 8; col++) {
+    int sx = col >> 2, cx = col & 3;
+    out2[sx][0 * 4 + cx] = (5793 * T[0][col] + 32768) >> 16;
+    out2[sx][1 * 4 + cx] = (8960 * T[1][col] - 540 * T[3][col] + 361 * T[5][col] - 1782 * T[7][col] + 32768) >> 16;
+    out2[sx][2 * 4 + cx] = (5352 * T[2][col] - 2217 * T[6][col] + 32768) >> 16;
+    out2[sx][3 * 4 + cx] = ( 637 * T[1][col] + 7596 * T[3][col] - 5076 * T[5][col] - 127 * T[7][col] + 32768) >> 16;
+  }
+}
+
+// ============================================================================
+// H.264 Quantization, Hadamard, Border-Only IDCT & DCT-Domain P_SKIP
+// ============================================================================
+
+static const uint8_t kZigZag4x4[16] = {
+  0,  1,  4,  8,
+  5,  2,  3,  6,
+  9, 12, 13, 10,
+  7, 11, 14, 15
+};
+static const uint8_t kZOrderBlk[4][4] = {
+  {  0,  1,  4,  5 },
+  {  2,  3,  6,  7 },
+  {  8,  9, 12, 13 },
+  { 10, 11, 14, 15 }
+};
+static const uint8_t kLumaBlkX[16] = { 0,1,0,1, 2,3,2,3, 0,1,0,1, 2,3,2,3 };
+static const uint8_t kLumaBlkY[16] = { 0,0,1,1, 0,0,1,1, 2,2,3,3, 2,2,3,3 };
+static const uint16_t kMf[6][3] = {
+  {13107, 5243, 8066}, {11916, 4660, 7490}, {10082, 4194, 6554},
+  { 9362, 3647, 5825}, { 8192, 3355, 5243}, { 7282, 2893, 4559}
+};
+static const uint8_t kLevelScale[6][3] = {
+  {10, 16, 13}, {11, 18, 14}, {13, 20, 16},
+  {14, 23, 18}, {16, 25, 20}, {18, 29, 23}
+};
+static const uint8_t kPosType[16] = {
+  0, 2, 0, 2,  2, 1, 2, 1,  0, 2, 0, 2,  2, 1, 2, 1
+};
+static const uint8_t kChromaQp[52] = {
+   0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,
+  20,21,22,23,24,25,26,27,28,29,29,30,31,32,32,33,34,34,35,35,
+  36,36,37,37,37,38,38,38,39,39,39,39
+};
+
+static inline uint8_t ClampU8(int32_t v) {
+  return (v < 0) ? 0 : ((v > 255) ? 255 : (uint8_t)v);
+}
+
+static inline int16_t Quant32(int32_t c, uint32_t mf, int qbits, uint32_t f) {
+  uint32_t ac = (c < 0) ? (uint32_t)(-c) : (uint32_t)c;
+  uint32_t lv = (ac * mf + f) >> qbits;
+  if (lv > 2047U) lv = 2047U;
+  return (int16_t)((c < 0) ? -(int32_t)lv : (int32_t)lv);
+}
+
+static inline int CalcNc(bool has_left, uint8_t nA, bool has_top, uint8_t nB) {
+  if (has_left && has_top) return (nA + nB + 1) >> 1;
+  if (has_left) return nA;
+  if (has_top) return nB;
+  return 0;
+}
+
+static void __attribute__((optimize("O2")))
+Hadamard4x4(const int32_t in[16], int32_t out[16], bool forward_div2) {
+  int32_t tmp[16];
+  for (int i = 0; i < 4; i++) {
+    int32_t s0 = in[i*4+0] + in[i*4+3], s3 = in[i*4+0] - in[i*4+3];
+    int32_t s1 = in[i*4+1] + in[i*4+2], s2 = in[i*4+1] - in[i*4+2];
+    tmp[i*4+0] = s0 + s1; tmp[i*4+1] = s3 + s2;
+    tmp[i*4+2] = s0 - s1; tmp[i*4+3] = s3 - s2;
+  }
+  for (int j = 0; j < 4; j++) {
+    int32_t s0 = tmp[0+j] + tmp[12+j], s3 = tmp[0+j] - tmp[12+j];
+    int32_t s1 = tmp[4+j] + tmp[8+j],  s2 = tmp[4+j] - tmp[8+j];
+    int32_t v0 = s0 + s1, v1 = s3 + s2, v2 = s0 - s1, v3 = s3 - s2;
+    if (forward_div2) {
+      out[0+j]  = (v0 >= 0) ? ((v0 + 1) >> 1) : -((-v0 + 1) >> 1);
+      out[4+j]  = (v1 >= 0) ? ((v1 + 1) >> 1) : -((-v1 + 1) >> 1);
+      out[8+j]  = (v2 >= 0) ? ((v2 + 1) >> 1) : -((-v2 + 1) >> 1);
+      out[12+j] = (v3 >= 0) ? ((v3 + 1) >> 1) : -((-v3 + 1) >> 1);
+    } else {
+      out[0+j] = v0; out[4+j] = v1; out[8+j] = v2; out[12+j] = v3;
+    }
+  }
+}
+
+static void __attribute__((noinline, optimize("O2")))
+InverseDct4x4ScalarPred(const int32_t in[16], uint8_t pred_dc, uint8_t rec[16]) {
+  int32_t tmp[16];
+  for (int i = 0; i < 4; i++) {
+    int32_t x0 = in[i*4+0], x1 = in[i*4+1], x2 = in[i*4+2], x3 = in[i*4+3];
+    int32_t e0 = x0 + x2, e1 = x0 - x2;
+    int32_t e2 = (x1 >> 1) - x3, e3 = x1 + (x3 >> 1);
+    tmp[i*4+0] = e0 + e3; tmp[i*4+1] = e1 + e2;
+    tmp[i*4+2] = e1 - e2; tmp[i*4+3] = e0 - e3;
+  }
+  int32_t p = (int32_t)pred_dc;
+  for (int j = 0; j < 4; j++) {
+    int32_t x0 = tmp[0+j], x1 = tmp[4+j], x2 = tmp[8+j], x3 = tmp[12+j];
+    int32_t e0 = x0 + x2, e1 = x0 - x2;
+    int32_t e2 = (x1 >> 1) - x3, e3 = x1 + (x3 >> 1);
+    rec[0*4+j] = ClampU8(p + ((e0 + e3 + 32) >> 6));
+    rec[1*4+j] = ClampU8(p + ((e1 + e2 + 32) >> 6));
+    rec[2*4+j] = ClampU8(p + ((e1 - e2 + 32) >> 6));
+    rec[3*4+j] = ClampU8(p + ((e0 - e3 + 32) >> 6));
+  }
+}
+
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+// 16-bit PIE SIMD Parseval DCT-signature SSD:
+// 4 x 128-bit vectors for Luma (32 int16), 2 x 128-bit vectors for Chroma (16 int16)
+static inline bool PieDctSigMatches(const H264MbDctSig *cur, const H264MbDctSig *prv,
+                                    uint32_t y_thresh, uint32_t c_thresh) {
+  uint32_t y_ssd = 0;
+  const int16_t *cy = &cur->y_sig[0][0];
+  const int16_t *py = &prv->y_sig[0][0];
+  asm volatile (
+    "ee.zero.accx\n"
+    "ee.vld.128.ip    q0, %[c], 16\n"
+    "ee.vld.128.ip    q1, %[p], 16\n"
+    "ee.vsubs.s16     q2, q0, q1\n"
+    "ee.vmulas.s16.accx q2, q2\n"
+    "ee.vld.128.ip    q0, %[c], 16\n"
+    "ee.vld.128.ip    q1, %[p], 16\n"
+    "ee.vsubs.s16     q2, q0, q1\n"
+    "ee.vmulas.s16.accx q2, q2\n"
+    "ee.vld.128.ip    q0, %[c], 16\n"
+    "ee.vld.128.ip    q1, %[p], 16\n"
+    "ee.vsubs.s16     q2, q0, q1\n"
+    "ee.vmulas.s16.accx q2, q2\n"
+    "ee.vld.128.ip    q0, %[c], 16\n"
+    "ee.vld.128.ip    q1, %[p], 16\n"
+    "ee.vsubs.s16     q2, q0, q1\n"
+    "ee.vmulas.s16.accx q2, q2\n"
+    "rur.accx_0       %[out]\n"
+    : [c] "+r"(cy), [p] "+r"(py), [out] "=r"(y_ssd)
+    :
+    : "memory"
+  );
+  if (y_ssd >= y_thresh) return false;
+
+  uint32_t c_ssd = 0;
+  const int16_t *cc = &cur->c_sig[0][0];
+  const int16_t *pc = &prv->c_sig[0][0];
+  asm volatile (
+    "ee.zero.accx\n"
+    "ee.vld.128.ip    q0, %[c], 16\n"
+    "ee.vld.128.ip    q1, %[p], 16\n"
+    "ee.vsubs.s16     q2, q0, q1\n"
+    "ee.vmulas.s16.accx q2, q2\n"
+    "ee.vld.128.ip    q0, %[c], 16\n"
+    "ee.vld.128.ip    q1, %[p], 16\n"
+    "ee.vsubs.s16     q2, q0, q1\n"
+    "ee.vmulas.s16.accx q2, q2\n"
+    "rur.accx_0       %[out]\n"
+    : [c] "+r"(cc), [p] "+r"(pc), [out] "=r"(c_ssd)
+    :
+    : "memory"
+  );
+  return c_ssd < c_thresh;
+}
+#else
+static inline bool PieDctSigMatches(const H264MbDctSig *cur, const H264MbDctSig *prv,
+                                    uint32_t y_thresh, uint32_t c_thresh) {
+  uint32_t y_ssd = 0;
+  for (int b = 0; b < 4; b++) {
+    for (int i = 0; i < 8; i++) {
+      int32_t d = (int32_t)cur->y_sig[b][i] - (int32_t)prv->y_sig[b][i];
+      y_ssd += (uint32_t)(d * d);
+    }
+  }
+  if (y_ssd >= y_thresh) return false;
+  uint32_t c_ssd = 0;
+  for (int b = 0; b < 4; b++) {
+    for (int i = 0; i < 4; i++) {
+      int32_t d = (int32_t)cur->c_sig[b][i] - (int32_t)prv->c_sig[b][i];
+      c_ssd += (uint32_t)(d * d);
+    }
+  }
+  return c_ssd < c_thresh;
+}
+#endif
+
+// ============================================================================
+// H264JpegDctEncoder Implementation (Dual-Core Slice-0/Slice-1 Pipelined)
+// ============================================================================
+
+static void *AllocPreferInternalSram(size_t sz) {
+  void *p = heap_caps_malloc(sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!p) p = heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p;
+}
+
+static void H264JpegCore0Entry(void *arg) {
+  ((H264JpegDctEncoder *)arg)->WorkerLoop();
+  vTaskDelete(NULL);
+}
+
+H264JpegDctEncoder::H264JpegDctEncoder() {
+  Width = Height = CodedHeight = CropBottom = MbW = MbH = MidMbY = 0;
+  LevelIdc = 31;
+  FrameNum = IdrPicId = 0;
+  Qp = 28;
+  Initialized = false;
+  AllSram = false;
+  Borders = NULL;
+  DctSigs = NULL;
+  TopY0 = TopY1 = TopCb = TopCr = NULL;
+  TopMeta = NULL;
+  BotHalf = NULL;
+  Jctx = NULL;
+  LocalMb = NULL;
+  Slice0Mbs = NULL;
+  Slice0Skip = NULL;
+  memset(Slices, 0, sizeof(Slices));
+  WorkerTask = NULL;
+  WorkStartSem = WorkDoneSem = NULL;
+  WorkerExit = false;
+  Slice0RowsReady = 0;
+  JobAbort = false;
+  JobIsIdr = false;
+  JobIs420 = false;
+  JobQp = 28;
+}
+
+H264JpegDctEncoder::~H264JpegDctEncoder() {
+  Free();
+}
+
+void H264JpegDctEncoder::WorkerLoop() {
+  while (true) {
+    if (xSemaphoreTake(WorkStartSem, portMAX_DELAY) != pdTRUE) continue;
+    if (WorkerExit) {
+      xSemaphoreGive(WorkDoneSem);
+      break;
+    }
+    EncodeSlice0Worker();
+    xSemaphoreGive(WorkDoneSem);
+  }
+}
+
+bool H264JpegDctEncoder::Init(uint16_t width, uint16_t height) {
+  Free();
+  if (width == 0 || height == 0 || (width & 15) != 0 || (height & 7) != 0) return false;
+
+  Width = width;
+  Height = height;
+  CodedHeight = (height + 15U) & ~15U;
+  CropBottom = CodedHeight - height;
+  MbW = width / 16U;
+  MbH = CodedHeight / 16U;
+  MidMbY = MbH / 2U;
+  uint32_t total_mbs = (uint32_t)MbW * MbH;
+  LevelIdc = (total_mbs <= 1620U) ? 30 : ((total_mbs <= 3600U) ? 31 : 40);
+  FrameNum = 0;
+  IdrPicId = 0;
+  Qp = (total_mbs > 3600U) ? 30 : 28;
+
+  Borders    = (H264MbBorderState *)heap_caps_calloc(total_mbs, sizeof(H264MbBorderState), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  DctSigs    = (H264MbDctSig *)heap_caps_aligned_alloc(16, total_mbs * sizeof(H264MbDctSig), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  size_t blk_row_sz = (size_t)MbW * 64U * sizeof(int16_t);  // <= 15.0 KB each so all fit in fragmented internal L1 SRAM!
+  TopY0      = (int16_t (*)[64])AllocPreferInternalSram(blk_row_sz);
+  TopY1      = (int16_t (*)[64])AllocPreferInternalSram(blk_row_sz);
+  TopCb      = (int16_t (*)[64])AllocPreferInternalSram(blk_row_sz);
+  TopCr      = (int16_t (*)[64])AllocPreferInternalSram(blk_row_sz);
+  TopMeta    = (TopHalfMeta *)AllocPreferInternalSram((size_t)MbW * sizeof(TopHalfMeta));
+  BotHalf    = (JpegHalfMbDct *)AllocPreferInternalSram(sizeof(JpegHalfMbDct));
+  Jctx       = (JpegParseCtx *)AllocPreferInternalSram(sizeof(JpegParseCtx));
+  LocalMb    = (JpegFullMbDct *)AllocPreferInternalSram(sizeof(JpegFullMbDct));
+  size_t s0_mbs = (size_t)MidMbY * MbW;
+  Slice0Mbs  = (JpegFullMbDct *)heap_caps_malloc(s0_mbs * sizeof(JpegFullMbDct), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  Slice0Skip = (uint8_t *)heap_caps_malloc(s0_mbs, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!Borders || !DctSigs || !TopY0 || !TopY1 || !TopCb || !TopCr || !TopMeta || !BotHalf || !Jctx || !LocalMb || !Slice0Mbs || !Slice0Skip) {
+    Serial.println(F("[H264_JPG] Allocation failed!"));
+    Free();
+    return false;
+  }
+  memset(DctSigs, 0, total_mbs * sizeof(H264MbDctSig));
+  AllSram = esp_ptr_internal(TopY0) && esp_ptr_internal(TopY1) && esp_ptr_internal(TopCb) &&
+            esp_ptr_internal(TopCr) && esp_ptr_internal(TopMeta) && esp_ptr_internal(BotHalf) &&
+            esp_ptr_internal(Jctx) && esp_ptr_internal(LocalMb);
+
+  size_t rbsp_cap = (total_mbs > 3600U) ? 114688 : 65536;
+  for (int s = 0; s < 2; s++) {
+    Slices[s].TopNzY  = (uint8_t *)calloc(MbW * 4, 1);
+    Slices[s].TopNzCb = (uint8_t *)calloc(MbW * 2, 1);
+    Slices[s].TopNzCr = (uint8_t *)calloc(MbW * 2, 1);
+    Slices[s].RbspCap = rbsp_cap;
+    Slices[s].RbspBuf = (uint8_t *)heap_caps_malloc(rbsp_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!Slices[s].TopNzY || !Slices[s].TopNzCb || !Slices[s].TopNzCr || !Slices[s].RbspBuf) {
+      Serial.println(F("[H264_JPG] Slice buffer allocation failed!"));
+      Free();
+      return false;
+    }
+  }
+
+  WorkStartSem = xSemaphoreCreateBinary();
+  WorkDoneSem  = xSemaphoreCreateBinary();
+  WorkerExit = false;
+  if (!WorkStartSem || !WorkDoneSem ||
+      xTaskCreatePinnedToCore(H264JpegCore0Entry, "H264JpgC0", 6144, this, 5, &WorkerTask, 0) != pdPASS) {
+    Serial.println(F("[H264_JPG] Core 0 worker creation failed!"));
+    WorkerTask = NULL;
+    Free();
+    return false;
+  }
+
+  Initialized = true;
+  Serial.printf("[H264_JPG] Compressed-Domain JPEG-DCT->H.264 ready: %ux%u (coded %ux%u, L%u.%u, all_sram=%d, free_sram=%u KB, free_psram=%u KB)\n",
+                Width, Height, Width, CodedHeight, LevelIdc / 10, LevelIdc % 10,
+                (int)AllSram,
+                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+                (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+  return true;
+}
+
+void H264JpegDctEncoder::Free() {
+  if (WorkerTask && WorkStartSem && WorkDoneSem) {
+    WorkerExit = true;
+    xSemaphoreGive(WorkStartSem);
+    xSemaphoreTake(WorkDoneSem, pdMS_TO_TICKS(500));
+    WorkerTask = NULL;
+  }
+  if (WorkStartSem) { vSemaphoreDelete(WorkStartSem); WorkStartSem = NULL; }
+  if (WorkDoneSem)  { vSemaphoreDelete(WorkDoneSem);  WorkDoneSem = NULL; }
+
+  if (Borders)    { free(Borders);    Borders = NULL; }
+  if (DctSigs)    { free(DctSigs);    DctSigs = NULL; }
+  if (TopY0)      { free(TopY0);      TopY0 = NULL; }
+  if (TopY1)      { free(TopY1);      TopY1 = NULL; }
+  if (TopCb)      { free(TopCb);      TopCb = NULL; }
+  if (TopCr)      { free(TopCr);      TopCr = NULL; }
+  if (TopMeta)    { free(TopMeta);    TopMeta = NULL; }
+  if (BotHalf)    { free(BotHalf);    BotHalf = NULL; }
+  if (Jctx)       { free(Jctx);       Jctx = NULL; }
+  if (LocalMb)    { free(LocalMb);    LocalMb = NULL; }
+  if (Slice0Mbs)  { free(Slice0Mbs);  Slice0Mbs = NULL; }
+  if (Slice0Skip) { free(Slice0Skip); Slice0Skip = NULL; }
+  AllSram = false;
+
+  for (int s = 0; s < 2; s++) {
+    if (Slices[s].TopNzY)  { free(Slices[s].TopNzY);  Slices[s].TopNzY = NULL; }
+    if (Slices[s].TopNzCb) { free(Slices[s].TopNzCb); Slices[s].TopNzCb = NULL; }
+    if (Slices[s].TopNzCr) { free(Slices[s].TopNzCr); Slices[s].TopNzCr = NULL; }
+    if (Slices[s].RbspBuf) { free(Slices[s].RbspBuf); Slices[s].RbspBuf = NULL; }
+  }
+  Initialized = false;
+}
+
+void __attribute__((optimize("O2")))
+H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uint16_t mby_start,
+                                  const JpegFullMbDct &mb, bool is_idr, bool is_420,
+                                  uint8_t qp, H264BitWriter *bw) {
+  H264JpegSliceCtx &sc = Slices[slice_idx];
+  int qp_div6 = qp / 6, qp_mod6 = qp % 6;
+  int qbits = 15 + qp_div6;
+  uint32_t f_intra = (1UL << qbits) / 3U;
+  int qbits_dc = qbits + 1;
+  uint32_t f_dc = f_intra << 1;
+
+  int cqp = kChromaQp[qp];
+  int cqp_div6 = cqp / 6, cqp_mod6 = cqp % 6;
+  int cqbits = 15 + cqp_div6;
+  uint32_t cf_intra = (1UL << cqbits) / 3U;
+  int cqbits_dc = cqbits + 1;
+  uint32_t cf_dc = cf_intra << 1;
+
+  bool has_top = (mby > mby_start);
+  bool has_left = (mbx > 0);
+  uint32_t mb_idx = (uint32_t)mby * MbW + mbx;
+  const H264MbBorderState *top_b  = has_top  ? &Borders[mb_idx - MbW] : NULL;
+  const H264MbBorderState *left_b = has_left ? &Borders[mb_idx - 1]   : NULL;
+
+  // 1. Exact I_16x16_DC predictor p_dc from persistent reconstructed neighbor border sums
+  uint8_t p_dc = 128;
+  if (has_top && has_left) {
+    p_dc = (uint8_t)((top_b->bot_y_sum + left_b->right_y_sum + 16U) >> 5);
+  } else if (has_top) {
+    p_dc = (uint8_t)((top_b->bot_y_sum + 8U) >> 4);
+  } else if (has_left) {
+    p_dc = (uint8_t)((left_b->right_y_sum + 8U) >> 4);
+  }
+  int32_t luma_dc_bias = 16 * (128 - (int32_t)p_dc);
+
+  // 2. Direct Q12 fused 8x8 DCT -> sixteen 4x4 H.264 blocks + 32-bit quant
+  int32_t y_dc_mat[16];
+  int16_t y_ac_q[16][15];
+  uint8_t y_ac_nz[16];
+  bool any_y_ac = false;
+
+  for (int q = 0; q < 4; q++) {
+    int qy = (q >> 1) * 2;
+    int qx = (q & 1) * 2;
+    int32_t w4[2][2][16];
+    FusedLuma8x8To4x4x4(mb.y[q], mb.y_rmask[q], w4);
+
+    for (int sy = 0; sy < 2; sy++) {
+      for (int sx = 0; sx < 2; sx++) {
+        int by = qy + sy, bx = qx + sx;
+        uint8_t blk = kZOrderBlk[by][bx];
+        const int32_t *w = w4[sy][sx];
+        y_dc_mat[by * 4 + bx] = w[0] + luma_dc_bias;
+
+        uint8_t nz = 0;
+        for (int k = 1; k < 16; k++) {
+          uint8_t pos = kZigZag4x4[k];
+          int16_t qv = Quant32(w[pos], kMf[qp_mod6][kPosType[pos]], qbits, f_intra);
+          y_ac_q[blk][k - 1] = qv;
+          if (qv != 0) nz++;
+        }
+        y_ac_nz[blk] = nz;
+        if (nz > 0) any_y_ac = true;
+      }
+    }
+  }
+
+  // 3. Luma 16x16 4x4 Hadamard DC + inverse Hadamard + border-only (7 sub-blocks) reconstruction
+  int32_t dc_had[16];
+  Hadamard4x4(y_dc_mat, dc_had, true);
+  int16_t y_dc_q[16];
+  int32_t y_dc_q_mat[16];
+  for (int k = 0; k < 16; k++) {
+    uint8_t pos = kZigZag4x4[k];
+    int16_t qv = Quant32(dc_had[pos], kMf[qp_mod6][0], qbits_dc, f_dc);
+    y_dc_q[k] = qv;
+    y_dc_q_mat[pos] = qv;
+  }
+
+  int32_t dc_inv[16];
+  Hadamard4x4(y_dc_q_mat, dc_inv, false);
+  int scale_dc = kLevelScale[qp_mod6][0];
+  int shift_dc = qp_div6 - 2;
+
+  static const uint8_t kBorderLumaBlks[7] = { 5, 7, 10, 11, 13, 14, 15 };
+  uint16_t bot_y_sum = 0, right_y_sum = 0;
+  for (int bi = 0; bi < 7; bi++) {
+    uint8_t blk = kBorderLumaBlks[bi];
+    int bx = kLumaBlkX[blk], by = kLumaBlkY[blk];
+    int32_t dc_val = (dc_inv[by * 4 + bx] * scale_dc) << shift_dc;
+    if (y_ac_nz[blk] == 0) {
+      uint16_t px4 = 4U * (uint16_t)ClampU8((int32_t)p_dc + ((dc_val + 32) >> 6));
+      if (bx == 3) right_y_sum += px4;
+      if (by == 3) bot_y_sum   += px4;
+    } else {
+      int32_t idct_in[16] = {0};
+      idct_in[0] = dc_val;
+      for (int k = 1; k < 16; k++) {
+        int16_t qv = y_ac_q[blk][k - 1];
+        if (qv != 0) {
+          uint8_t pos = kZigZag4x4[k];
+          idct_in[pos] = ((int32_t)qv * kLevelScale[qp_mod6][kPosType[pos]]) << qp_div6;
+        }
+      }
+      uint8_t rec4[16];
+      InverseDct4x4ScalarPred(idct_in, p_dc, rec4);
+      if (bx == 3) right_y_sum += (uint16_t)rec4[3] + rec4[7] + rec4[11] + rec4[15];
+      if (by == 3) bot_y_sum   += (uint16_t)rec4[12] + rec4[13] + rec4[14] + rec4[15];
+    }
+  }
+
+  // 4. Chroma Cb & Cr compressed-domain 4:2:2->4:2:0 fold + DC prediction + border-only recon
+  int16_t cb_dc_q[4], cr_dc_q[4];
+  int16_t cb_ac_q[4][15], cr_ac_q[4][15];
+  uint8_t cb_ac_nz[4], cr_ac_nz[4];
+  bool any_c_dc = false, any_c_ac = false;
+  H264MbBorderState new_b = {};
+  new_b.bot_y_sum = bot_y_sum;
+  new_b.right_y_sum = right_y_sum;
+
+  for (int ch = 0; ch < 2; ch++) {
+    uint16_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    if (has_top) {
+      s0 = (ch == 0) ? top_b->bot_cb_s0 : top_b->bot_cr_s0;
+      s1 = (ch == 0) ? top_b->bot_cb_s1 : top_b->bot_cr_s1;
+    }
+    if (has_left) {
+      s2 = (ch == 0) ? left_b->right_cb_s2 : left_b->right_cr_s2;
+      s3 = (ch == 0) ? left_b->right_cb_s3 : left_b->right_cr_s3;
+    }
+    uint8_t cdc[4];
+    if (has_top && has_left) {
+      cdc[0] = (uint8_t)((s0 + s2 + 4U) >> 3);
+      cdc[1] = (uint8_t)((s1 + 2U) >> 2);
+      cdc[2] = (uint8_t)((s3 + 2U) >> 2);
+      cdc[3] = (uint8_t)((s1 + s3 + 4U) >> 3);
+    } else if (has_top) {
+      cdc[0] = cdc[2] = (uint8_t)((s0 + 2U) >> 2);
+      cdc[1] = cdc[3] = (uint8_t)((s1 + 2U) >> 2);
+    } else if (has_left) {
+      cdc[0] = cdc[1] = (uint8_t)((s2 + 2U) >> 2);
+      cdc[2] = cdc[3] = (uint8_t)((s3 + 2U) >> 2);
+    } else {
+      cdc[0] = cdc[1] = cdc[2] = cdc[3] = 128;
+    }
+
+    int32_t cw4[4][16];
+    if (!is_420) {
+      const int16_t (*csrc)[64] = (ch == 0) ? mb.cb : mb.cr;
+      const uint8_t *crm        = (ch == 0) ? mb.cb_rmask : mb.cr_rmask;
+      FusedChroma422To2x4x4(csrc[0], crm[0], &cw4[0]);  // b=0, b=1
+      FusedChroma422To2x4x4(csrc[1], crm[1], &cw4[2]);  // b=2, b=3
+    } else {
+      int32_t tmp4[2][2][16];
+      const int16_t *csrc = (ch == 0) ? mb.cb[0] : mb.cr[0];
+      uint8_t crm         = (ch == 0) ? mb.cb_rmask[0] : mb.cr_rmask[0];
+      FusedLuma8x8To4x4x4(csrc, crm, tmp4);
+      memcpy(cw4[0], tmp4[0][0], 64);
+      memcpy(cw4[1], tmp4[0][1], 64);
+      memcpy(cw4[2], tmp4[1][0], 64);
+      memcpy(cw4[3], tmp4[1][1], 64);
+    }
+
+    int16_t *dc_q       = (ch == 0) ? cb_dc_q : cr_dc_q;
+    int16_t (*ac_q)[15] = (ch == 0) ? cb_ac_q : cr_ac_q;
+    uint8_t *ac_nz      = (ch == 0) ? cb_ac_nz : cr_ac_nz;
+
+    int32_t c_dc[4];
+    for (int b = 0; b < 4; b++) {
+      c_dc[b] = cw4[b][0] + 16 * (128 - (int32_t)cdc[b]);
+      uint8_t nz = 0;
+      for (int k = 1; k < 16; k++) {
+        uint8_t pos = kZigZag4x4[k];
+        int16_t qv = Quant32(cw4[b][pos], kMf[cqp_mod6][kPosType[pos]], cqbits, cf_intra);
+        ac_q[b][k - 1] = qv;
+        if (qv != 0) nz++;
+      }
+      ac_nz[b] = nz;
+      if (nz > 0) any_c_ac = true;
+    }
+
+    int32_t h0 = (c_dc[0] + c_dc[1]) + (c_dc[2] + c_dc[3]);
+    int32_t h1 = (c_dc[0] - c_dc[1]) + (c_dc[2] - c_dc[3]);
+    int32_t h2 = (c_dc[0] + c_dc[1]) - (c_dc[2] + c_dc[3]);
+    int32_t h3 = (c_dc[0] - c_dc[1]) - (c_dc[2] - c_dc[3]);
+    dc_q[0] = Quant32(h0, kMf[cqp_mod6][0], cqbits_dc, cf_dc);
+    dc_q[1] = Quant32(h1, kMf[cqp_mod6][0], cqbits_dc, cf_dc);
+    dc_q[2] = Quant32(h2, kMf[cqp_mod6][0], cqbits_dc, cf_dc);
+    dc_q[3] = Quant32(h3, kMf[cqp_mod6][0], cqbits_dc, cf_dc);
+    if (dc_q[0] || dc_q[1] || dc_q[2] || dc_q[3]) any_c_dc = true;
+
+    int32_t ih[4];
+    ih[0] = ((int32_t)dc_q[0] + dc_q[1]) + ((int32_t)dc_q[2] + dc_q[3]);
+    ih[1] = ((int32_t)dc_q[0] - dc_q[1]) + ((int32_t)dc_q[2] - dc_q[3]);
+    ih[2] = ((int32_t)dc_q[0] + dc_q[1]) - ((int32_t)dc_q[2] + dc_q[3]);
+    ih[3] = ((int32_t)dc_q[0] - dc_q[1]) - ((int32_t)dc_q[2] - dc_q[3]);
+    int cscale_dc = kLevelScale[cqp_mod6][0];
+
+    uint16_t bs0 = 0, bs1 = 0, rs2 = 0, rs3 = 0;
+    for (int b = 1; b < 4; b++) {  // b=0 is interior; only b=1,2,3 touch right/bottom border
+      int32_t dc_val = ((ih[b] * cscale_dc) << cqp_div6) >> 1;
+      if (ac_nz[b] == 0) {
+        uint16_t px4 = 4U * (uint16_t)ClampU8((int32_t)cdc[b] + ((dc_val + 32) >> 6));
+        if (b == 1) rs2 = px4;
+        else if (b == 2) bs0 = px4;
+        else { bs1 = px4; rs3 = px4; }
+      } else {
+        int32_t idct_in[16] = {0};
+        idct_in[0] = dc_val;
+        for (int k = 1; k < 16; k++) {
+          int16_t qv = ac_q[b][k - 1];
+          if (qv != 0) {
+            uint8_t pos = kZigZag4x4[k];
+            idct_in[pos] = ((int32_t)qv * kLevelScale[cqp_mod6][kPosType[pos]]) << cqp_div6;
+          }
+        }
+        uint8_t rec4[16];
+        InverseDct4x4ScalarPred(idct_in, cdc[b], rec4);
+        uint16_t rsum = (uint16_t)rec4[3] + rec4[7] + rec4[11] + rec4[15];
+        uint16_t bsum = (uint16_t)rec4[12] + rec4[13] + rec4[14] + rec4[15];
+        if (b == 1) rs2 = rsum;
+        else if (b == 2) bs0 = bsum;
+        else { bs1 = bsum; rs3 = rsum; }
+      }
+    }
+    if (ch == 0) {
+      new_b.bot_cb_s0 = bs0; new_b.bot_cb_s1 = bs1;
+      new_b.right_cb_s2 = rs2; new_b.right_cb_s3 = rs3;
+    } else {
+      new_b.bot_cr_s0 = bs0; new_b.bot_cr_s1 = bs1;
+      new_b.right_cr_s2 = rs2; new_b.right_cr_s3 = rs3;
+    }
+  }
+  Borders[mb_idx] = new_b;
+
+  // 5. Write CAVLC bitstream (best_mode = 2: I_16x16_DC)
+  int cbp_chroma = any_c_ac ? 2 : (any_c_dc ? 1 : 0);
+  int cbp_luma = any_y_ac ? 1 : 0;
+  uint32_t i_mb_type = 1U + 2U + 4U * (uint32_t)cbp_chroma + 12U * (uint32_t)cbp_luma;
+  bw_put_ue(bw, is_idr ? i_mb_type : (i_mb_type + 5U));
+  bw_put_ue(bw, 0);  // intra_chroma_pred_mode = 0 (DC)
+  bw_put_se(bw, 0);  // mb_qp_delta = 0
+
+  int nC_dc = CalcNc(has_left, sc.LeftNzY[0], has_top, sc.TopNzY[mbx * 4 + 0]);
+  H264EncodeCavlcBlock(bw, y_dc_q, 16, nC_dc);
+
+  uint8_t cur_nz_y[4][4] = {{0}};
+  if (cbp_luma) {
+    for (int blk = 0; blk < 16; blk++) {
+      int bx = kLumaBlkX[blk], by = kLumaBlkY[blk];
+      bool hl = (bx > 0) || has_left;
+      bool ht = (by > 0) || has_top;
+      uint8_t nA = (bx > 0) ? cur_nz_y[by][bx - 1] : sc.LeftNzY[by];
+      uint8_t nB = (by > 0) ? cur_nz_y[by - 1][bx] : sc.TopNzY[mbx * 4 + bx];
+      H264EncodeCavlcBlock(bw, y_ac_q[blk], 15, CalcNc(hl, nA, ht, nB));
+      cur_nz_y[by][bx] = y_ac_nz[blk];
+    }
+  }
+  for (int i = 0; i < 4; i++) {
+    sc.LeftNzY[i] = cur_nz_y[i][3];
+    sc.TopNzY[mbx * 4 + i] = cur_nz_y[3][i];
+  }
+
+  if (cbp_chroma >= 1) {
+    H264EncodeCavlcBlock(bw, cb_dc_q, 4, -1);
+    H264EncodeCavlcBlock(bw, cr_dc_q, 4, -1);
+  }
+
+  uint8_t cur_nz_cb[2][2] = {{0}}, cur_nz_cr[2][2] = {{0}};
+  if (cbp_chroma == 2) {
+    for (int b = 0; b < 4; b++) {
+      int bx = b & 1, by = b >> 1;
+      bool hl = (bx > 0) || has_left;
+      bool ht = (by > 0) || has_top;
+      uint8_t nA = (bx > 0) ? cur_nz_cb[by][bx - 1] : sc.LeftNzCb[by];
+      uint8_t nB = (by > 0) ? cur_nz_cb[by - 1][bx] : sc.TopNzCb[mbx * 2 + bx];
+      H264EncodeCavlcBlock(bw, cb_ac_q[b], 15, CalcNc(hl, nA, ht, nB));
+      cur_nz_cb[by][bx] = cb_ac_nz[b];
+    }
+    for (int b = 0; b < 4; b++) {
+      int bx = b & 1, by = b >> 1;
+      bool hl = (bx > 0) || has_left;
+      bool ht = (by > 0) || has_top;
+      uint8_t nA = (bx > 0) ? cur_nz_cr[by][bx - 1] : sc.LeftNzCr[by];
+      uint8_t nB = (by > 0) ? cur_nz_cr[by - 1][bx] : sc.TopNzCr[mbx * 2 + bx];
+      H264EncodeCavlcBlock(bw, cr_ac_q[b], 15, CalcNc(hl, nA, ht, nB));
+      cur_nz_cr[by][bx] = cr_ac_nz[b];
+    }
+  }
+  for (int i = 0; i < 2; i++) {
+    sc.LeftNzCb[i] = cur_nz_cb[i][1];
+    sc.TopNzCb[mbx * 2 + i] = cur_nz_cb[1][i];
+    sc.LeftNzCr[i] = cur_nz_cr[i][1];
+    sc.TopNzCr[mbx * 2 + i] = cur_nz_cr[1][i];
+  }
+}
+
+void __attribute__((optimize("O2")))
+H264JpegDctEncoder::EncodeSlice0Worker() {
+  H264JpegSliceCtx &sc = Slices[0];
+  sc.RbspLen = 0;
+  sc.SkippedMbs = 0;
+  bool is_idr = JobIsIdr;
+  bool is_420 = JobIs420;
+  uint8_t qp = JobQp;
+
+  H264BitWriter bw;
+  bw_init(&bw, sc.RbspBuf, sc.RbspCap);
+  bw_put_ue(&bw, 0);                         // first_mb_in_slice = 0
+  bw_put_ue(&bw, is_idr ? 2 : 0);            // slice_type: 2=I, 0=P
+  bw_put_ue(&bw, 0);                         // pps_id
+  bw_put(&bw, FrameNum & 0xFF, 8);
+  if (is_idr) {
+    bw_put_ue(&bw, IdrPicId & 0xFF);
+    bw_put(&bw, 0, 1);
+    bw_put(&bw, 0, 1);
+  } else {
+    bw_put(&bw, 0, 1);
+    bw_put(&bw, 0, 1);
+    bw_put(&bw, 0, 1);
+  }
+  bw_put_se(&bw, (int32_t)qp - 26);
+  bw_put_ue(&bw, 1);                         // disable_deblocking_filter_idc = 1
+
+  memset(sc.TopNzY, 0, MbW * 4);
+  memset(sc.TopNzCb, 0, MbW * 2);
+  memset(sc.TopNzCr, 0, MbW * 2);
+
+  uint32_t skip_run = 0;
+  uint16_t skipped = 0;
+
+  for (uint16_t mby = 0; mby < MidMbY; mby++) {
+    while (Slice0RowsReady <= mby && !JobAbort) {
+      taskYIELD();
+    }
+    if (JobAbort) return;
+
+    memset(sc.LeftNzY, 0, 4);
+    memset(sc.LeftNzCb, 0, 2);
+    memset(sc.LeftNzCr, 0, 2);
+
+    uint32_t row_base = (uint32_t)mby * MbW;
+    for (uint16_t mbx = 0; mbx < MbW; mbx++) {
+      uint32_t idx = row_base + mbx;
+      if (Slice0Skip[idx]) {
+        skip_run++;
+        skipped++;
+        memset(sc.LeftNzY, 0, 4);
+        memset(sc.TopNzY + mbx * 4, 0, 4);
+        memset(sc.LeftNzCb, 0, 2);
+        memset(sc.TopNzCb + mbx * 2, 0, 2);
+        memset(sc.LeftNzCr, 0, 2);
+        memset(sc.TopNzCr + mbx * 2, 0, 2);
+        continue;
+      }
+      if (!is_idr) {
+        bw_put_ue(&bw, skip_run);
+        skip_run = 0;
+      }
+      EncodeCodedMb(0, mbx, mby, 0, Slice0Mbs[idx], is_idr, is_420, qp, &bw);
+    }
+  }
+
+  if (!is_idr && skip_run > 0) {
+    bw_put_ue(&bw, skip_run);
+  }
+  sc.RbspLen = bw_finish_rbsp(&bw);
+  sc.SkippedMbs = skipped;
+}
+
+size_t __attribute__((optimize("O2")))
+H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
+                                    uint8_t *out_buf, size_t out_cap,
+                                    bool force_idr, H264PieStats *stats) {
+  if (!Initialized || !jpeg_buf || !out_buf) return 0;
+  uint32_t t0 = micros();
+
+  JpegParseCtx &jctx = *Jctx;
+  if (!ParseJpegHeaders(jpeg_buf, jpeg_len, &jctx)) return 0;
+  if (jctx.width != Width || jctx.height != Height) return 0;
+
+  bool is_idr = force_idr || (FrameNum == 0) || (FrameNum >= 120);
+  if (is_idr) FrameNum = 0;
+
+  size_t out_pos = 0;
+  if (is_idr) {
+    out_pos = H264WriteSpsPpsExt(out_buf, out_cap, MbW, MbH, LevelIdc, CropBottom);
+    if (out_pos == 0) return 0;
+  }
+
+  uint8_t qp = Qp;
+  if (qp < 24) qp = 24;
+  if (qp > 42) qp = 42;
+  uint16_t refresh_row = (uint16_t)(FrameNum % MbH);
+
+  // Orthonormal Parseval DCT SSD threshold scaled for unbinned 1x1 HD/FHD shot noise + JPEG quantizer step qtab[1]
+  uint32_t qd = (qp > 26) ? (uint32_t)(qp - 26) : 0U;
+  uint32_t qy_step = jctx.qtab[jctx.comp_qt[0]][1];
+  uint32_t qc_step = jctx.qtab[jctx.comp_qt[1]][1];
+  const uint32_t kSkipYSsdThresh = 16000U + 24U * qy_step * qy_step + qd * qd * 800U;
+  const uint32_t kSkipCSsdThresh =  6000U + 12U * qc_step * qc_step + qd * qd * 350U;
+
+  // Launch Core 0 Slice-0 consumer immediately so it runs row-by-row behind our Huffman scan!
+  Slice0RowsReady = 0;
+  JobAbort = false;
+  JobIsIdr = is_idr;
+  JobIs420 = jctx.is_420;
+  JobQp = qp;
+  __sync_synchronize();
+  xSemaphoreGive(WorkStartSem);
+
+  // Initialize Slice 1 writer on Core 1
+  H264JpegSliceCtx &sc1 = Slices[1];
+  sc1.RbspLen = 0;
+  sc1.SkippedMbs = 0;
+  H264BitWriter bw1;
+  bw_init(&bw1, sc1.RbspBuf, sc1.RbspCap);
+  bw_put_ue(&bw1, (uint32_t)MidMbY * MbW);   // first_mb_in_slice
+  bw_put_ue(&bw1, is_idr ? 2 : 0);
+  bw_put_ue(&bw1, 0);
+  bw_put(&bw1, FrameNum & 0xFF, 8);
+  if (is_idr) {
+    bw_put_ue(&bw1, IdrPicId & 0xFF);
+    bw_put(&bw1, 0, 1);
+    bw_put(&bw1, 0, 1);
+  } else {
+    bw_put(&bw1, 0, 1);
+    bw_put(&bw1, 0, 1);
+    bw_put(&bw1, 0, 1);
+  }
+  bw_put_se(&bw1, (int32_t)qp - 26);
+  bw_put_ue(&bw1, 1);
+
+  memset(sc1.TopNzY, 0, MbW * 4);
+  memset(sc1.TopNzCb, 0, MbW * 2);
+  memset(sc1.TopNzCr, 0, MbW * 2);
+  uint32_t s1_skip_run = 0;
+  uint16_t s1_skipped = 0;
+
+  JpegBitReader br = { jctx.scan_ptr, jctx.scan_end, 0, 0, false };
+  int32_t dc_pred[3] = { 0, 0, 0 };
+  uint32_t mcu_counter = 0;
+  const JpegHuffLut *h_ydc = &jctx.huff[jctx.comp_dc[0]];
+  const JpegHuffLut *h_yac = &jctx.huff[jctx.comp_ac[0]];
+  const JpegHuffLut *h_udc = &jctx.huff[jctx.comp_dc[1]];
+  const JpegHuffLut *h_uac = &jctx.huff[jctx.comp_ac[1]];
+  const JpegHuffLut *h_vdc = &jctx.huff[jctx.comp_dc[2]];
+  const JpegHuffLut *h_vac = &jctx.huff[jctx.comp_ac[2]];
+  const uint16_t *q_y = jctx.qtab[jctx.comp_qt[0]];
+  const uint16_t *q_u = jctx.qtab[jctx.comp_qt[1]];
+  const uint16_t *q_v = jctx.qtab[jctx.comp_qt[2]];
+
+  uint16_t jpeg_mcu_rows_y = jctx.is_420 ? ((Height + 15U) / 16U) : ((Height + 7U) / 8U);
+  alignas(16) H264MbDctSig cur_sig;
+  JpegFullMbDct &local_mb = *LocalMb;
+
+  for (uint16_t mby = 0; mby < MbH; mby++) {
+    bool in_s0 = (mby < MidMbY);
+    if (!in_s0) {
+      memset(sc1.LeftNzY, 0, 4);
+      memset(sc1.LeftNzCb, 0, 2);
+      memset(sc1.LeftNzCr, 0, 2);
+    }
+
+    if (!jctx.is_420) {
+      // 1. Decode top 16x8 MCU row (mcu_y = 2 * mby) into 0-wait-state internal L1 SRAM arrays
+      for (uint16_t mbx = 0; mbx < MbW; mbx++) {
+        if (jctx.restart_interval > 0 && mcu_counter > 0 && (mcu_counter % jctx.restart_interval) == 0) {
+          JpegHandleRestart(br, dc_pred);
+        }
+        TopHalfMeta &tm = TopMeta[mbx];
+        tm.y0_rmask = DecodeLumaBlock8x8(br, h_ydc, h_yac, q_y, dc_pred[0], TopY0[mbx], tm.y0_sig);
+        tm.y1_rmask = DecodeLumaBlock8x8(br, h_ydc, h_yac, q_y, dc_pred[0], TopY1[mbx], tm.y1_sig);
+        tm.cb_rmask = DecodeChromaBlock8x8(br, h_udc, h_uac, q_u, dc_pred[1], TopCb[mbx], tm.cb_sig);
+        tm.cr_rmask = DecodeChromaBlock8x8(br, h_vdc, h_vac, q_v, dc_pred[2], TopCr[mbx], tm.cr_sig);
+        mcu_counter++;
+      }
+
+      // 2. Decode bottom 16x8 MCU row (mcu_y = 2 * mby + 1) & check P_SKIP / dispatch MB!
+      bool has_bot_mcu_row = ((uint16_t)(2U * mby + 1U) < jpeg_mcu_rows_y);
+      JpegHalfMbDct &bh = *BotHalf;
+      for (uint16_t mbx = 0; mbx < MbW; mbx++) {
+        const TopHalfMeta &tm = TopMeta[mbx];
+        if (has_bot_mcu_row) {
+          if (jctx.restart_interval > 0 && mcu_counter > 0 && (mcu_counter % jctx.restart_interval) == 0) {
+            JpegHandleRestart(br, dc_pred);
+          }
+          bh.y0_rmask = DecodeLumaBlock8x8(br, h_ydc, h_yac, q_y, dc_pred[0], bh.y0, bh.y0_sig);
+          bh.y1_rmask = DecodeLumaBlock8x8(br, h_ydc, h_yac, q_y, dc_pred[0], bh.y1, bh.y1_sig);
+          bh.cb_rmask = DecodeChromaBlock8x8(br, h_udc, h_uac, q_u, dc_pred[1], bh.cb, bh.cb_sig);
+          bh.cr_rmask = DecodeChromaBlock8x8(br, h_vdc, h_vac, q_v, dc_pred[2], bh.cr, bh.cr_sig);
+          mcu_counter++;
+        } else {
+          // 1080 -> 1088 bottom 8-line padding: repeat last 8-line strip (cropped by SPS crop_bottom=4)
+          memcpy(bh.y0, TopY0[mbx], 128); memcpy(bh.y0_sig, tm.y0_sig, 16); bh.y0_rmask = tm.y0_rmask;
+          memcpy(bh.y1, TopY1[mbx], 128); memcpy(bh.y1_sig, tm.y1_sig, 16); bh.y1_rmask = tm.y1_rmask;
+          memcpy(bh.cb, TopCb[mbx], 128); memcpy(bh.cb_sig, tm.cb_sig,  8); bh.cb_rmask = tm.cb_rmask;
+          memcpy(bh.cr, TopCr[mbx], 128); memcpy(bh.cr_sig, tm.cr_sig,  8); bh.cr_rmask = tm.cr_rmask;
+        }
+
+        memcpy(cur_sig.y_sig[0], tm.y0_sig, 16);
+        memcpy(cur_sig.y_sig[1], tm.y1_sig, 16);
+        memcpy(cur_sig.y_sig[2], bh.y0_sig, 16);
+        memcpy(cur_sig.y_sig[3], bh.y1_sig, 16);
+        memcpy(cur_sig.c_sig[0], tm.cb_sig, 8);
+        memcpy(cur_sig.c_sig[1], bh.cb_sig, 8);
+        memcpy(cur_sig.c_sig[2], tm.cr_sig, 8);
+        memcpy(cur_sig.c_sig[3], bh.cr_sig, 8);
+
+        uint32_t mb_idx = (uint32_t)mby * MbW + mbx;
+        bool do_skip = (!is_idr && mby != refresh_row) &&
+                       PieDctSigMatches(&cur_sig, &DctSigs[mb_idx], kSkipYSsdThresh, kSkipCSsdThresh);
+
+        if (in_s0) {
+          if (do_skip) {
+            Slice0Skip[mb_idx] = 1;
+          } else {
+            Slice0Skip[mb_idx] = 0;
+            DctSigs[mb_idx] = cur_sig;
+            JpegFullMbDct &dst = Slice0Mbs[mb_idx];
+            memcpy(dst.y[0], TopY0[mbx], 128); dst.y_rmask[0] = tm.y0_rmask;
+            memcpy(dst.y[1], TopY1[mbx], 128); dst.y_rmask[1] = tm.y1_rmask;
+            memcpy(dst.y[2], bh.y0,      128); dst.y_rmask[2] = bh.y0_rmask;
+            memcpy(dst.y[3], bh.y1,      128); dst.y_rmask[3] = bh.y1_rmask;
+            memcpy(dst.cb[0], TopCb[mbx], 128); dst.cb_rmask[0] = tm.cb_rmask;
+            memcpy(dst.cb[1], bh.cb,      128); dst.cb_rmask[1] = bh.cb_rmask;
+            memcpy(dst.cr[0], TopCr[mbx], 128); dst.cr_rmask[0] = tm.cr_rmask;
+            memcpy(dst.cr[1], bh.cr,      128); dst.cr_rmask[1] = bh.cr_rmask;
+          }
+        } else {
+          if (do_skip) {
+            s1_skip_run++;
+            s1_skipped++;
+            memset(sc1.LeftNzY, 0, 4);
+            memset(sc1.TopNzY + mbx * 4, 0, 4);
+            memset(sc1.LeftNzCb, 0, 2);
+            memset(sc1.TopNzCb + mbx * 2, 0, 2);
+            memset(sc1.LeftNzCr, 0, 2);
+            memset(sc1.TopNzCr + mbx * 2, 0, 2);
+          } else {
+            if (!is_idr) {
+              bw_put_ue(&bw1, s1_skip_run);
+              s1_skip_run = 0;
+            }
+            DctSigs[mb_idx] = cur_sig;
+            memcpy(local_mb.y[0], TopY0[mbx], 128); local_mb.y_rmask[0] = tm.y0_rmask;
+            memcpy(local_mb.y[1], TopY1[mbx], 128); local_mb.y_rmask[1] = tm.y1_rmask;
+            memcpy(local_mb.y[2], bh.y0,      128); local_mb.y_rmask[2] = bh.y0_rmask;
+            memcpy(local_mb.y[3], bh.y1,      128); local_mb.y_rmask[3] = bh.y1_rmask;
+            memcpy(local_mb.cb[0], TopCb[mbx], 128); local_mb.cb_rmask[0] = tm.cb_rmask;
+            memcpy(local_mb.cb[1], bh.cb,      128); local_mb.cb_rmask[1] = bh.cb_rmask;
+            memcpy(local_mb.cr[0], TopCr[mbx], 128); local_mb.cr_rmask[0] = tm.cr_rmask;
+            memcpy(local_mb.cr[1], bh.cr,      128); local_mb.cr_rmask[1] = bh.cr_rmask;
+            EncodeCodedMb(1, mbx, mby, MidMbY, local_mb, is_idr, false, qp, &bw1);
+          }
+        }
+      }
+    } else {
+      // YUV420 JPEG (16x16 MCU = Y00, Y01, Y10, Y11, Cb, Cr)
+      for (uint16_t mbx = 0; mbx < MbW; mbx++) {
+        if (jctx.restart_interval > 0 && mcu_counter > 0 && (mcu_counter % jctx.restart_interval) == 0) {
+          JpegHandleRestart(br, dc_pred);
+        }
+        memset(&cur_sig, 0, sizeof(cur_sig));
+        for (int q = 0; q < 4; q++) {
+          local_mb.y_rmask[q] = DecodeLumaBlock8x8(br, h_ydc, h_yac, q_y, dc_pred[0], local_mb.y[q], cur_sig.y_sig[q]);
+        }
+        local_mb.cb_rmask[0] = DecodeChromaBlock8x8(br, h_udc, h_uac, q_u, dc_pred[1], local_mb.cb[0], cur_sig.c_sig[0]);
+        local_mb.cr_rmask[0] = DecodeChromaBlock8x8(br, h_vdc, h_vac, q_v, dc_pred[2], local_mb.cr[0], cur_sig.c_sig[2]);
+        local_mb.cb_rmask[1] = 0;
+        local_mb.cr_rmask[1] = 0;
+        mcu_counter++;
+
+        uint32_t mb_idx = (uint32_t)mby * MbW + mbx;
+        bool do_skip = (!is_idr && mby != refresh_row) &&
+                       PieDctSigMatches(&cur_sig, &DctSigs[mb_idx], kSkipYSsdThresh, kSkipCSsdThresh);
+        if (in_s0) {
+          if (do_skip) {
+            Slice0Skip[mb_idx] = 1;
+          } else {
+            Slice0Skip[mb_idx] = 0;
+            DctSigs[mb_idx] = cur_sig;
+            Slice0Mbs[mb_idx] = local_mb;
+          }
+        } else {
+          if (do_skip) {
+            s1_skip_run++;
+            s1_skipped++;
+            memset(sc1.LeftNzY, 0, 4);
+            memset(sc1.TopNzY + mbx * 4, 0, 4);
+            memset(sc1.LeftNzCb, 0, 2);
+            memset(sc1.TopNzCb + mbx * 2, 0, 2);
+            memset(sc1.LeftNzCr, 0, 2);
+            memset(sc1.TopNzCr + mbx * 2, 0, 2);
+          } else {
+            if (!is_idr) {
+              bw_put_ue(&bw1, s1_skip_run);
+              s1_skip_run = 0;
+            }
+            DctSigs[mb_idx] = cur_sig;
+            EncodeCodedMb(1, mbx, mby, MidMbY, local_mb, is_idr, true, qp, &bw1);
+          }
+        }
+      }
+    }
+
+    if (in_s0) {
+      __sync_synchronize();
+      Slice0RowsReady = mby + 1;
+    }
+  }
+
+  if (!is_idr && s1_skip_run > 0) {
+    bw_put_ue(&bw1, s1_skip_run);
+  }
+  sc1.RbspLen = bw_finish_rbsp(&bw1);
+  sc1.SkippedMbs = s1_skipped;
+
+  // Wait for Core 0 to finish Slice 0
+  xSemaphoreTake(WorkDoneSem, portMAX_DELAY);
+
+  if (Slices[0].RbspLen == 0 || Slices[1].RbspLen == 0) {
+    return 0;
+  }
+
+  uint8_t nal_hdr = is_idr ? 0x65 : 0x41;
+  size_t n0 = H264WriteAnnexB(out_buf + out_pos, out_cap - out_pos, nal_hdr, Slices[0].RbspBuf, Slices[0].RbspLen);
+  if (n0 == 0) return 0;
+  out_pos += n0;
+
+  size_t n1 = H264WriteAnnexB(out_buf + out_pos, out_cap - out_pos, nal_hdr, Slices[1].RbspBuf, Slices[1].RbspLen);
+  if (n1 == 0) return 0;
+  out_pos += n1;
+
+  // Resolution-scaled rate control
+  uint32_t scale = ((uint32_t)MbW * MbH) / 1200U;  // 1x at SD, 3x at HD, ~7x at FHD
+  if (scale < 1U) scale = 1U;
+  uint32_t idr_hi = (scale >= 6U) ? 65000U : (24000U * scale);
+  uint32_t idr_lo = (scale >= 6U) ? 26000U : (10000U * scale);
+  uint32_t p_hi   = (scale >= 6U) ? 24000U : (9000U * scale);
+  uint32_t p_lo   = (scale >= 6U) ?  6000U : (2500U * scale);
+
+  if (is_idr) {
+    IdrPicId++;
+    if (out_pos > idr_hi && Qp < 40) Qp += 2;
+    else if (out_pos < idr_lo && Qp > 25) Qp -= 1;
+  } else {
+    if (out_pos > p_hi * 2U && Qp < 40) Qp += 2;
+    else if (out_pos > p_hi && Qp < 40) Qp += 1;
+    else if (out_pos < p_lo && Qp > 25) Qp -= 1;
+  }
+
+  FrameNum++;
+  if (stats) {
+    stats->encode_us = micros() - t0;
+    stats->skipped_mbs = Slices[0].SkippedMbs + Slices[1].SkippedMbs;
+    stats->total_mbs = MbW * MbH;
+    stats->qp_used = qp;
+    stats->is_idr = is_idr;
+  }
+  return out_pos;
+}

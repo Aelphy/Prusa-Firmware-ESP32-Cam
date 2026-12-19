@@ -73,12 +73,17 @@ WebRtcSession::WebRtcSession() {
   SrtpStarted = false;
   ForceIdr = true;
   YuvStarted = false;
+  UseJpegDct = false;
+  StreamW = 640;
+  StreamH = 480;
+  ActiveCfgFrameSize = 2;
   memset(&Dtls, 0, sizeof(Dtls));
   memset(&Srtp, 0, sizeof(Srtp));
   FrameIdx = 0;
   LastFrameMs = 0;
   LastStunCheckMs = 0;
   FrameBuf = NULL;
+  FrameBufCap = 0;
 }
 
 void WebRtcSession::Init(WebRtcSendOfferFn offer_cb, void *cb_ctx) {
@@ -104,14 +109,18 @@ bool WebRtcSession::StaticSendToPeer(const uint8_t *data, size_t len, void *ctx)
 
 bool WebRtcSession::SendUdpToPeer(const uint8_t *data, size_t len) {
   if (UdpSock < 0 || !HasPeerAddr) return false;
-  for (int attempt = 0; attempt < 6; attempt++) {
+  for (int attempt = 0; attempt < 32; attempt++) {
     int ret = sendto(UdpSock, data, len, 0, (struct sockaddr *)&PeerAddr, sizeof(PeerAddr));
     if (ret == (int)len) {
       esp_rom_delay_us(80);   // Gentle Wi-Fi MAC TX pacing for multi-packet FU-A bursts
       return true;
     }
     if (errno == ENOMEM || errno == EAGAIN || errno == EWOULDBLOCK) {
-      esp_rom_delay_us(500);
+      if (attempt < 6) {
+        esp_rom_delay_us(400);
+      } else {
+        vTaskDelay(1);        // Yield so lwIP/Wi-Fi TX ring can drain large HD/FHD IDR bursts
+      }
       continue;
     }
     break;
@@ -403,7 +412,7 @@ void WebRtcSession::OnRequest(const char *req_id, uint32_t fps, uint32_t ttl_sec
   StartMs = millis();
   xSemaphoreGive(Lock);
 
-  xTaskCreatePinnedToCore(WebRtcTaskEntry, "WebRtcTask", 8192, this, 5, &TaskHandle, 1);
+  xTaskCreatePinnedToCore(WebRtcTaskEntry, "WebRtcTask", 10240, this, 5, &TaskHandle, 1);
 }
 
 void WebRtcSession::OnAnswer(const char *sdp_str) {
@@ -512,7 +521,7 @@ void WebRtcSession::TaskLoop() {
     "a=sendonly\r\n"
     "a=rtcp-mux\r\n"
     "a=rtpmap:96 H264/90000\r\n"
-    "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01e\r\n"
+    "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e028\r\n"
     "a=rtcp-fb:96 nack\r\n"
     "a=rtcp-fb:96 nack pli\r\n"
     "a=ssrc:%lu cname:prusacam\r\n"
@@ -541,7 +550,8 @@ void WebRtcSession::TaskLoop() {
     Active = false;
     return;
   }
-  FrameBuf = (uint8_t *)heap_caps_malloc(65536, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  FrameBufCap = 229376;  // 224 KB supports SD, HD (720p), and FHD (1080p) IDR keyframes
+  FrameBuf = (uint8_t *)heap_caps_malloc(FrameBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
   // Send SDP Offer back via Socket.IO callback
   if (OfferCb) {
@@ -617,12 +627,28 @@ void WebRtcSession::TaskLoop() {
       break;
     }
 
-    // Start SRTP + OV3660 YUV422 capture + PIE H.264 encoder as soon as DTLS reaches ESTABLISHED
+    // Start SRTP + camera + H.264 encoder (raw YUV422 PIE for SD 640x480; compressed-domain JPEG-DCT PIE for HD/FHD)
     if (Dtls.state == DTLS_STATE_ESTABLISHED && !SrtpStarted) {
       if (WebRtcSrtpInit(&Srtp, Dtls.srtp_server_key, Dtls.srtp_server_salt, Ssrc, 96)) {
-        if (Encoder.Init(640, 480) && SystemCamera.StartWebRtcYuv(640, 480)) {
-          // Discard 10 warm-up frames (~600 ms at 16.7 fps) so OV3660 DMA, AEC & AWB converge
-          for (int w = 0; w < 10; w++) {
+        ActiveCfgFrameSize = SystemCamera.GetFrameSize();
+        uint16_t cfg_w = SystemCamera.GetFrameSizeWidth();
+        uint16_t cfg_h = SystemCamera.GetFrameSizeHeight();
+        UseJpegDct = (cfg_w > 640 || cfg_h > 480);
+        StreamW = UseJpegDct ? cfg_w : 640;
+        StreamH = UseJpegDct ? cfg_h : 480;
+
+        bool ok = false;
+        if (!UseJpegDct) {
+          ok = Encoder.Init(640, 480) && SystemCamera.StartWebRtcYuv(640, 480);
+        } else {
+          framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
+          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 38 : 33;
+          ok = JpegEncoder.Init(StreamW, StreamH) && SystemCamera.StartWebRtcJpeg(tfs, jq);
+        }
+
+        if (ok) {
+          int warm_frames = UseJpegDct ? 6 : 10;
+          for (int w = 0; w < warm_frames; w++) {
             camera_fb_t *warm = SystemCamera.GrabWebRtcYuvFrame();
             if (warm) SystemCamera.ReturnWebRtcYuvFrame(warm);
             vTaskDelay(pdMS_TO_TICKS(55));
@@ -630,26 +656,74 @@ void WebRtcSession::TaskLoop() {
           YuvStarted = true;
           SrtpStarted = true;
           ForceIdr = true;
-          Serial.println(F("[WEBRTC] SRTP + OV3660 YUV422 + PIE H.264 READY! Streaming live camera..."));
+          Serial.printf("[WEBRTC] SRTP + %s (%ux%u) READY! Streaming live camera...\n",
+                        UseJpegDct ? "JPEG-DCT->H.264" : "RAW-YUV422->H.264", StreamW, StreamH);
           continue;  // Drain any UDP/DTLS packets that arrived during camera init before sending first IDR
         } else {
-          Serial.println(F("[WEBRTC] Failed to start YUV422 camera or H264 encoder!"));
+          Serial.println(F("[WEBRTC] Failed to start camera or H264 encoder!"));
           StopRequested = true;
         }
       }
     }
 
-    // Grab raw YUV422 frame from OV3660, encode with PIE H.264, and send over SRTP
+    // Support live mid-stream SD <-> HD <-> FHD resolution switching from the Prusa App / UI!
+    if (SrtpStarted && SystemCamera.GetFrameSize() != ActiveCfgFrameSize) {
+      ActiveCfgFrameSize = SystemCamera.GetFrameSize();
+      uint16_t new_w = SystemCamera.GetFrameSizeWidth();
+      uint16_t new_h = SystemCamera.GetFrameSizeHeight();
+      bool new_jpeg = (new_w > 640 || new_h > 480);
+      uint16_t target_w = new_jpeg ? new_w : 640;
+      uint16_t target_h = new_jpeg ? new_h : 480;
+      if (target_w != StreamW || target_h != StreamH || new_jpeg != UseJpegDct) {
+        Serial.printf("[WEBRTC] Live resolution switch %ux%u -> %ux%u (%s)\n",
+                      StreamW, StreamH, target_w, target_h, new_jpeg ? "JPEG-DCT" : "YUV422");
+        Encoder.Free();
+        JpegEncoder.Free();
+        UseJpegDct = new_jpeg;
+        StreamW = target_w;
+        StreamH = target_h;
+        bool ok = false;
+        if (!UseJpegDct) {
+          ok = Encoder.Init(640, 480) && SystemCamera.StartWebRtcYuv(640, 480);
+        } else {
+          framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
+          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 38 : 33;
+          ok = JpegEncoder.Init(StreamW, StreamH) && SystemCamera.StartWebRtcJpeg(tfs, jq);
+        }
+        if (!ok) {
+          StopRequested = true;
+          continue;
+        }
+        for (int w = 0; w < 6; w++) {
+          camera_fb_t *warm = SystemCamera.GrabWebRtcYuvFrame();
+          if (warm) SystemCamera.ReturnWebRtcYuvFrame(warm);
+          vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        ForceIdr = true;
+        fps_window_ms = millis();
+        fps_window_frames = 0;
+        continue;
+      }
+    }
+
+    // Grab frame from OV3660, encode/transcode to H.264, and send over SRTP
     if (SrtpStarted && FrameBuf && (now - LastFrameMs >= frame_interval_ms)) {
       camera_fb_t *fb = SystemCamera.GrabWebRtcYuvFrame();
       if (fb) {
         LastFrameMs = now;
         H264PieStats st = {};
         size_t flen = 0;
-        if (fb->len >= 640 * 480 * 2) {
-          bool send_idr = ForceIdr || (FrameIdx == 10);
-          flen = Encoder.EncodeYuyvFrame(fb->buf, FrameBuf, 65536, send_idr, &st);
-          ForceIdr = false;
+        bool send_idr = ForceIdr || (FrameIdx == 10);
+        if (!UseJpegDct) {
+          if (fb->len >= 640 * 480 * 2) {
+            flen = Encoder.EncodeYuyvFrame(fb->buf, FrameBuf, FrameBufCap, send_idr, &st);
+            ForceIdr = false;
+          }
+        } else {
+          if (fb->len >= 256) {
+            flen = JpegEncoder.EncodeJpegFrame(fb->buf, fb->len, FrameBuf, FrameBufCap, send_idr, &st);
+            if (flen > 0) ForceIdr = false;
+          }
         }
         SystemCamera.ReturnWebRtcYuvFrame(fb);
 
@@ -660,8 +734,9 @@ void WebRtcSession::TaskLoop() {
           if (st.is_idr || fps_window_frames >= 30) {
             uint32_t win_dt = millis() - fps_window_ms;
             float live_fps = (win_dt > 0 && fps_window_frames > 1) ? (fps_window_frames * 1000.0f / win_dt) : 0.0f;
-            Serial.printf("[WEBRTC] Frame #%lu %s: %u B, enc=%.1f ms, live=%.1f fps, skip=%u/%u (%u%%), QP=%u\n",
+            Serial.printf("[WEBRTC] Frame #%lu %s (%ux%u): %u B, enc=%.1f ms, live=%.1f fps, skip=%u/%u (%u%%), QP=%u\n",
                           (unsigned long)FrameIdx, st.is_idr ? "IDR" : "P  ",
+                          StreamW, StreamH,
                           (unsigned)flen, st.encode_us / 1000.0f, live_fps,
                           (unsigned)st.skipped_mbs, (unsigned)st.total_mbs,
                           (unsigned)((st.skipped_mbs * 100U) / (st.total_mbs ? st.total_mbs : 1)),
@@ -685,6 +760,7 @@ void WebRtcSession::TaskLoop() {
     YuvStarted = false;
   }
   Encoder.Free();
+  JpegEncoder.Free();
   if (rx_buf) free(rx_buf);
   if (FrameBuf) { free(FrameBuf); FrameBuf = NULL; }
   WebRtcDtlsFree(&Dtls);
