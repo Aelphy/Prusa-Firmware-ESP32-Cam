@@ -21,6 +21,7 @@ bool WebRtcCryptoInit(WebRtcIdentity *id);
 void WebRtcCryptoRandom(uint8_t *out, size_t len);
 
 bool WebRtcSha256(const uint8_t *data, size_t len, uint8_t out32[32]);
+void WebRtcMd5(const uint8_t *data, size_t len, uint8_t out16[16]);
 bool WebRtcHmacSha256(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len, uint8_t out32[32]);
 bool WebRtcHmacSha1(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len, uint8_t out20[20]);
 

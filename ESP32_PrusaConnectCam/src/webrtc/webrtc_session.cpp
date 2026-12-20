@@ -13,14 +13,37 @@ WebRtcSession SystemWebRtc;
 #define STUN_MAGIC_COOKIE       0x2112A442UL
 #define STUN_BINDING_REQUEST    0x0001
 #define STUN_BINDING_RESPONSE   0x0101
+#define TURN_ALLOCATE_REQUEST   0x0003
+#define TURN_ALLOCATE_RESPONSE  0x0103
+#define TURN_ALLOCATE_ERROR     0x0113
+#define TURN_REFRESH_REQUEST    0x0004
+#define TURN_REFRESH_RESPONSE   0x0104
+#define TURN_REFRESH_ERROR      0x0114
+#define TURN_SEND_INDICATION    0x0016
+#define TURN_DATA_INDICATION    0x0017
+#define TURN_CHANBIND_REQUEST   0x0009
+#define TURN_CHANBIND_RESPONSE  0x0109
+#define TURN_CHANBIND_ERROR     0x0119
+
 #define STUN_ATTR_MAPPED_ADDR   0x0001
 #define STUN_ATTR_USERNAME      0x0006
 #define STUN_ATTR_MSG_INTEGRITY 0x0008
+#define STUN_ATTR_ERROR_CODE    0x0009
+#define TURN_ATTR_CHANNEL_NUM   0x000C
+#define TURN_ATTR_LIFETIME      0x000D
+#define TURN_ATTR_XOR_PEER_ADDR 0x0012
+#define TURN_ATTR_DATA          0x0013
+#define TURN_ATTR_REALM         0x0014
+#define TURN_ATTR_NONCE         0x0015
+#define TURN_ATTR_XOR_RELAYED   0x0016
+#define TURN_ATTR_REQ_TRANSPORT 0x0019
 #define STUN_ATTR_XOR_MAPPED    0x0020
 #define STUN_ATTR_PRIORITY      0x0024
 #define STUN_ATTR_USE_CANDIDATE 0x0025
 #define STUN_ATTR_FINGERPRINT   0x8028
 #define STUN_ATTR_ICE_CONTROLLING 0x802A
+
+#define TURN_TX_BUF_CAP         1600
 
 static inline uint16_t r16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
 static inline uint32_t r32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
@@ -28,6 +51,79 @@ static inline void w16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] 
 static inline void w32(uint8_t *p, uint32_t v) {
   p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
   p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)(v & 0xFF);
+}
+
+static bool IsNonPublicIpv4(uint32_t host_ip) {
+  if ((host_ip >> 24) == 0 || (host_ip >> 24) == 10 || (host_ip >> 24) == 127) return true;
+  if ((host_ip & 0xFFF00000UL) == 0xAC100000UL) return true;  // 172.16.0.0/12
+  if ((host_ip & 0xFFFF0000UL) == 0xC0A80000UL) return true;  // 192.168.0.0/16
+  if ((host_ip & 0xFFFF0000UL) == 0xA9FE0000UL) return true;  // 169.254.0.0/16
+  if ((host_ip & 0xFFC00000UL) == 0x64400000UL) return true;  // 100.64.0.0/10 (RFC 6598 CGNAT)
+  return false;
+}
+
+static size_t WriteStunAttr(uint8_t *pkt, size_t pos, uint16_t atype, const void *val, uint16_t alen) {
+  w16(pkt + pos, atype); pos += 2;
+  w16(pkt + pos, alen);  pos += 2;
+  if (alen > 0 && val) {
+    memcpy(pkt + pos, val, alen);
+    pos += alen;
+  }
+  while (pos & 3) pkt[pos++] = 0;
+  return pos;
+}
+
+static size_t WriteXorAddrAttr(uint8_t *pkt, size_t pos, uint16_t atype, const struct sockaddr_in *sa) {
+  uint8_t val[8];
+  val[0] = 0x00;
+  val[1] = 0x01;  // IPv4
+  uint16_t xport = ntohs(sa->sin_port) ^ (uint16_t)(STUN_MAGIC_COOKIE >> 16);
+  uint32_t xip   = ntohl(sa->sin_addr.s_addr) ^ STUN_MAGIC_COOKIE;
+  w16(val + 2, xport);
+  w32(val + 4, xip);
+  return WriteStunAttr(pkt, pos, atype, val, 8);
+}
+
+static bool ParseXorAddrAttr(const uint8_t *val, uint16_t alen,
+                             struct sockaddr_in *out_sa,
+                             char *out_ip, size_t ip_cap, uint16_t *out_port) {
+  if (alen < 8 || val[1] != 0x01) return false;
+  uint16_t hport = r16(val + 2) ^ (uint16_t)(STUN_MAGIC_COOKIE >> 16);
+  uint32_t hip   = r32(val + 4) ^ STUN_MAGIC_COOKIE;
+  if (out_sa) {
+    memset(out_sa, 0, sizeof(*out_sa));
+    out_sa->sin_family = AF_INET;
+    out_sa->sin_port = htons(hport);
+    out_sa->sin_addr.s_addr = htonl(hip);
+  }
+  if (out_ip && ip_cap > 0) {
+    snprintf(out_ip, ip_cap, "%u.%u.%u.%u",
+             (unsigned)((hip >> 24) & 0xFF), (unsigned)((hip >> 16) & 0xFF),
+             (unsigned)((hip >> 8) & 0xFF),  (unsigned)(hip & 0xFF));
+  }
+  if (out_port) *out_port = hport;
+  return true;
+}
+
+static bool SendDatagramWithPacing(int sock, const uint8_t *data, size_t len, const struct sockaddr_in *dst) {
+  if (sock < 0 || !dst) return false;
+  for (int attempt = 0; attempt < 32; attempt++) {
+    int ret = sendto(sock, data, len, 0, (const struct sockaddr *)dst, sizeof(*dst));
+    if (ret == (int)len) {
+      esp_rom_delay_us(80);   // Gentle Wi-Fi MAC TX pacing for multi-packet FU-A bursts
+      return true;
+    }
+    if (errno == ENOMEM || errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (attempt < 6) {
+        esp_rom_delay_us(400);
+      } else {
+        vTaskDelay(1);        // Yield so lwIP/Wi-Fi TX ring can drain large HD/FHD IDR bursts
+      }
+      continue;
+    }
+    break;
+  }
+  return false;
 }
 
 static void GenRandomAlnum(char *out, size_t len) {
@@ -65,10 +161,21 @@ WebRtcSession::WebRtcSession() {
   TargetFps = 12;
   TtlSec = 300;
   StartMs = 0;
-  StunHost[0] = '\0';
-  StunPort = 3478;
+  memset(&IceCfg, 0, sizeof(IceCfg));
+  TurnSock = -1;
+  memset(&TurnServerAddr, 0, sizeof(TurnServerAddr));
+  TurnAllocated = false;
+  RelayIp[0] = '\0';
+  RelayPort = 0;
+  TurnRealm[0] = '\0';
+  TurnNonce[0] = '\0';
+  memset(TurnKey, 0, sizeof(TurnKey));
+  HasTurnKey = false;
+  LastTurnRefreshMs = 0;
+  TurnTxBuf = NULL;
   RemoteCandCount = 0;
   HasPeerAddr = false;
+  PeerViaTurn = false;
   IceNominated = false;
   SrtpStarted = false;
   ForceIdr = true;
@@ -108,24 +215,369 @@ bool WebRtcSession::StaticSendToPeer(const uint8_t *data, size_t len, void *ctx)
 }
 
 bool WebRtcSession::SendUdpToPeer(const uint8_t *data, size_t len) {
-  if (UdpSock < 0 || !HasPeerAddr) return false;
-  for (int attempt = 0; attempt < 32; attempt++) {
-    int ret = sendto(UdpSock, data, len, 0, (struct sockaddr *)&PeerAddr, sizeof(PeerAddr));
-    if (ret == (int)len) {
-      esp_rom_delay_us(80);   // Gentle Wi-Fi MAC TX pacing for multi-packet FU-A bursts
-      return true;
-    }
-    if (errno == ENOMEM || errno == EAGAIN || errno == EWOULDBLOCK) {
-      if (attempt < 6) {
-        esp_rom_delay_us(400);
-      } else {
-        vTaskDelay(1);        // Yield so lwIP/Wi-Fi TX ring can drain large HD/FHD IDR bursts
-      }
-      continue;
-    }
-    break;
+  if (!HasPeerAddr) return false;
+  if (PeerViaTurn) {
+    return TurnSendToAddr(&PeerAddr, data, len);
   }
+  return SendDatagramWithPacing(UdpSock, data, len, &PeerAddr);
+}
+
+void WebRtcSession::ComputeTurnKey() {
+  char buf[384];
+  int n = snprintf(buf, sizeof(buf), "%s:%s:%s", IceCfg.turn_user, TurnRealm, IceCfg.turn_pass);
+  if (n > 0 && (size_t)n < sizeof(buf)) {
+    WebRtcMd5((const uint8_t *)buf, (size_t)n, TurnKey);
+    HasTurnKey = true;
+  }
+}
+
+size_t WebRtcSession::AppendTurnAuth(uint8_t *pkt, size_t pos) const {
+  pos = WriteStunAttr(pkt, pos, STUN_ATTR_USERNAME, IceCfg.turn_user, (uint16_t)strlen(IceCfg.turn_user));
+  pos = WriteStunAttr(pkt, pos, TURN_ATTR_REALM, TurnRealm, (uint16_t)strlen(TurnRealm));
+  pos = WriteStunAttr(pkt, pos, TURN_ATTR_NONCE, TurnNonce, (uint16_t)strlen(TurnNonce));
+  w16(pkt + 2, (uint16_t)((pos - 20) + 24));
+  uint8_t hmac[20];
+  WebRtcHmacSha1(TurnKey, 16, pkt, pos, hmac);
+  pos = WriteStunAttr(pkt, pos, STUN_ATTR_MSG_INTEGRITY, hmac, 20);
+  w16(pkt + 2, (uint16_t)(pos - 20));
+  return pos;
+}
+
+bool WebRtcSession::TurnAllocate(char *srflx_fallback_ip, size_t ip_cap, uint16_t *srflx_fallback_port) {
+  TurnAllocated = false;
+  RelayIp[0] = '\0';
+  RelayPort = 0;
+  if (!IceCfg.has_turn || !IceCfg.turn_host[0] || !IceCfg.turn_user[0]) {
+    return false;
+  }
+
+  struct addrinfo hints = {};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  struct addrinfo *res = NULL;
+  char port_str[8];
+  snprintf(port_str, sizeof(port_str), "%u", (unsigned)(IceCfg.turn_port ? IceCfg.turn_port : 3478));
+  if (getaddrinfo(IceCfg.turn_host, port_str, &hints, &res) != 0 || !res) {
+    Serial.printf("[WEBRTC] TURN DNS resolve failed for %s\n", IceCfg.turn_host);
+    return false;
+  }
+  memcpy(&TurnServerAddr, res->ai_addr, sizeof(TurnServerAddr));
+  freeaddrinfo(res);
+
+  TurnSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (TurnSock < 0) return false;
+  struct sockaddr_in bind_addr = {};
+  bind_addr.sin_family = AF_INET;
+  bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  bind_addr.sin_port = htons(0);
+  if (bind(TurnSock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+    close(TurnSock); TurnSock = -1;
+    return false;
+  }
+  int flags = fcntl(TurnSock, F_GETFL, 0);
+  fcntl(TurnSock, F_SETFL, flags | O_NONBLOCK);
+
+  // Step 1: Unauthenticated Allocate Request -> expect 401 Challenge with REALM + NONCE
+  uint8_t req1[32];
+  w16(req1 + 0, TURN_ALLOCATE_REQUEST);
+  w32(req1 + 4, STUN_MAGIC_COOKIE);
+  WebRtcCryptoRandom(req1 + 8, 12);
+  size_t pos1 = 20;
+  const uint8_t udp_proto[4] = { 17, 0, 0, 0 };  // IANA UDP = 17
+  pos1 = WriteStunAttr(req1, pos1, TURN_ATTR_REQ_TRANSPORT, udp_proto, 4);
+  w16(req1 + 2, (uint16_t)(pos1 - 20));
+
+  TurnRealm[0] = '\0';
+  TurnNonce[0] = '\0';
+  uint8_t resp[512];
+  bool got_challenge = false;
+  for (int try_idx = 0; try_idx < 2 && !got_challenge; try_idx++) {
+    sendto(TurnSock, req1, pos1, 0, (struct sockaddr *)&TurnServerAddr, sizeof(TurnServerAddr));
+    uint32_t t0 = millis();
+    while (millis() - t0 < 350) {
+      struct sockaddr_in from;
+      socklen_t flen = sizeof(from);
+      int n = recvfrom(TurnSock, resp, sizeof(resp), 0, (struct sockaddr *)&from, &flen);
+      if (n >= 20 && memcmp(resp + 8, req1 + 8, 12) == 0) {
+        uint16_t mtype = r16(resp);
+        uint16_t mlen = r16(resp + 2);
+        size_t off = 20;
+        while (off + 4 <= (size_t)(20 + mlen) && off + 4 <= (size_t)n) {
+          uint16_t atype = r16(resp + off);
+          uint16_t alen  = r16(resp + off + 2);
+          off += 4;
+          if (off + alen > (size_t)n) break;
+          if (atype == TURN_ATTR_REALM && alen < sizeof(TurnRealm)) {
+            memcpy(TurnRealm, resp + off, alen);
+            TurnRealm[alen] = '\0';
+          } else if (atype == TURN_ATTR_NONCE && alen < sizeof(TurnNonce)) {
+            memcpy(TurnNonce, resp + off, alen);
+            TurnNonce[alen] = '\0';
+          } else if (mtype == TURN_ALLOCATE_RESPONSE && atype == TURN_ATTR_XOR_RELAYED) {
+            if (ParseXorAddrAttr(resp + off, alen, NULL, RelayIp, sizeof(RelayIp), &RelayPort)) {
+              TurnAllocated = true;
+              LastTurnRefreshMs = millis();
+              return true;
+            }
+          }
+          off += (alen + 3) & ~3;
+        }
+        if (mtype == TURN_ALLOCATE_ERROR && TurnRealm[0] && TurnNonce[0]) {
+          got_challenge = true;
+          break;
+        }
+      }
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+  }
+
+  if (!got_challenge) {
+    Serial.println(F("[WEBRTC] TURN Allocate 401 challenge timed out"));
+    close(TurnSock); TurnSock = -1;
+    return false;
+  }
+
+  // Step 2: Authenticated Allocate Request using MD5(username ":" realm ":" credential)
+  for (int auth_round = 0; auth_round < 2; auth_round++) {
+    ComputeTurnKey();
+    uint8_t req2[512];
+    w16(req2 + 0, TURN_ALLOCATE_REQUEST);
+    w32(req2 + 4, STUN_MAGIC_COOKIE);
+    WebRtcCryptoRandom(req2 + 8, 12);
+    size_t pos2 = 20;
+    pos2 = WriteStunAttr(req2, pos2, TURN_ATTR_REQ_TRANSPORT, udp_proto, 4);
+    uint8_t life_val[4];
+    w32(life_val, 600);
+    pos2 = WriteStunAttr(req2, pos2, TURN_ATTR_LIFETIME, life_val, 4);
+    pos2 = AppendTurnAuth(req2, pos2);
+
+    bool stale_retry = false;
+    for (int try_idx = 0; try_idx < 2 && !stale_retry; try_idx++) {
+      sendto(TurnSock, req2, pos2, 0, (struct sockaddr *)&TurnServerAddr, sizeof(TurnServerAddr));
+      uint32_t t0 = millis();
+      while (millis() - t0 < 400) {
+        struct sockaddr_in from;
+        socklen_t flen = sizeof(from);
+        int n = recvfrom(TurnSock, resp, sizeof(resp), 0, (struct sockaddr *)&from, &flen);
+        if (n >= 20 && memcmp(resp + 8, req2 + 8, 12) == 0) {
+          uint16_t mtype = r16(resp);
+          uint16_t mlen = r16(resp + 2);
+          int err_code = 0;
+          size_t off = 20;
+          while (off + 4 <= (size_t)(20 + mlen) && off + 4 <= (size_t)n) {
+            uint16_t atype = r16(resp + off);
+            uint16_t alen  = r16(resp + off + 2);
+            off += 4;
+            if (off + alen > (size_t)n) break;
+            if (atype == TURN_ATTR_XOR_RELAYED) {
+              ParseXorAddrAttr(resp + off, alen, NULL, RelayIp, sizeof(RelayIp), &RelayPort);
+            } else if (atype == STUN_ATTR_XOR_MAPPED && srflx_fallback_ip && !srflx_fallback_ip[0]) {
+              ParseXorAddrAttr(resp + off, alen, NULL, srflx_fallback_ip, ip_cap, srflx_fallback_port);
+            } else if (atype == STUN_ATTR_ERROR_CODE && alen >= 4) {
+              err_code = (resp[off + 2] & 0x07) * 100 + resp[off + 3];
+            } else if (atype == TURN_ATTR_REALM && alen < sizeof(TurnRealm)) {
+              memcpy(TurnRealm, resp + off, alen); TurnRealm[alen] = '\0';
+            } else if (atype == TURN_ATTR_NONCE && alen < sizeof(TurnNonce)) {
+              memcpy(TurnNonce, resp + off, alen); TurnNonce[alen] = '\0';
+            }
+            off += (alen + 3) & ~3;
+          }
+          if (mtype == TURN_ALLOCATE_RESPONSE && RelayIp[0] && RelayPort != 0) {
+            TurnAllocated = true;
+            LastTurnRefreshMs = millis();
+            Serial.printf("[WEBRTC] TURN allocated relay=%s:%u via %s:%u (realm=%s)\n",
+                          RelayIp, (unsigned)RelayPort, IceCfg.turn_host, (unsigned)IceCfg.turn_port, TurnRealm);
+            return true;
+          }
+          if (mtype == TURN_ALLOCATE_ERROR) {
+            Serial.printf("[WEBRTC] TURN Allocate error code=%d\n", err_code);
+            if (err_code == 438 && auth_round == 0) {
+              stale_retry = true;
+              break;
+            }
+            close(TurnSock); TurnSock = -1;
+            return false;
+          }
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+      }
+    }
+    if (!stale_retry) break;
+  }
+
+  close(TurnSock); TurnSock = -1;
   return false;
+}
+
+bool WebRtcSession::TurnSendChannelBind(int cand_idx) {
+  if (!TurnAllocated || TurnSock < 0 || !HasTurnKey) return false;
+  if (cand_idx < 0 || cand_idx >= RemoteCandCount || !RemoteCands[cand_idx].valid) return false;
+
+  uint16_t chan = (uint16_t)(0x4000 + cand_idx);
+  RemoteCands[cand_idx].turn_chan = chan;
+  RemoteCands[cand_idx].turn_perm_sent = true;
+
+  uint8_t pkt[512];
+  w16(pkt + 0, TURN_CHANBIND_REQUEST);
+  w32(pkt + 4, STUN_MAGIC_COOKIE);
+  WebRtcCryptoRandom(pkt + 8, 12);
+  pkt[8] = 0xCB;
+  pkt[9] = (uint8_t)cand_idx;
+  size_t pos = 20;
+
+  uint8_t ch_val[4] = { (uint8_t)(chan >> 8), (uint8_t)(chan & 0xFF), 0, 0 };
+  pos = WriteStunAttr(pkt, pos, TURN_ATTR_CHANNEL_NUM, ch_val, 4);
+  pos = WriteXorAddrAttr(pkt, pos, TURN_ATTR_XOR_PEER_ADDR, &RemoteCands[cand_idx].addr);
+  pos = AppendTurnAuth(pkt, pos);
+
+  return sendto(TurnSock, pkt, pos, 0, (struct sockaddr *)&TurnServerAddr, sizeof(TurnServerAddr)) == (int)pos;
+}
+
+bool WebRtcSession::TurnSendRefresh(uint32_t lifetime_sec) {
+  if (!TurnAllocated || TurnSock < 0 || !HasTurnKey) return false;
+  uint8_t pkt[512];
+  w16(pkt + 0, TURN_REFRESH_REQUEST);
+  w32(pkt + 4, STUN_MAGIC_COOKIE);
+  WebRtcCryptoRandom(pkt + 8, 12);
+  size_t pos = 20;
+  uint8_t life_val[4];
+  w32(life_val, lifetime_sec);
+  pos = WriteStunAttr(pkt, pos, TURN_ATTR_LIFETIME, life_val, 4);
+  pos = AppendTurnAuth(pkt, pos);
+  return sendto(TurnSock, pkt, pos, 0, (struct sockaddr *)&TurnServerAddr, sizeof(TurnServerAddr)) == (int)pos;
+}
+
+bool WebRtcSession::TurnSendToAddr(const struct sockaddr_in *dst, const uint8_t *data, size_t len) {
+  if (!TurnAllocated || TurnSock < 0 || !TurnTxBuf || !dst || !data) return false;
+
+  int cidx = FindRemoteCandidate(dst);
+  if (cidx >= 0 && RemoteCands[cidx].turn_chan_bound && (4 + len <= TURN_TX_BUF_CAP)) {
+    // Fast 4-byte RFC 5766 ChannelData framing
+    w16(TurnTxBuf + 0, RemoteCands[cidx].turn_chan);
+    w16(TurnTxBuf + 2, (uint16_t)len);
+    memcpy(TurnTxBuf + 4, data, len);
+    return SendDatagramWithPacing(TurnSock, TurnTxBuf, 4 + len, &TurnServerAddr);
+  }
+
+  // Fallback: RFC 5766 Send Indication (0x0016) before ChannelBind ACK arrives
+  size_t padded_len = (len + 3) & ~3;
+  if (20 + 12 + 4 + padded_len > TURN_TX_BUF_CAP) return false;
+  w16(TurnTxBuf + 0, TURN_SEND_INDICATION);
+  w32(TurnTxBuf + 4, STUN_MAGIC_COOKIE);
+  WebRtcCryptoRandom(TurnTxBuf + 8, 12);
+  size_t pos = 20;
+  pos = WriteXorAddrAttr(TurnTxBuf, pos, TURN_ATTR_XOR_PEER_ADDR, dst);
+  pos = WriteStunAttr(TurnTxBuf, pos, TURN_ATTR_DATA, data, (uint16_t)len);
+  w16(TurnTxBuf + 2, (uint16_t)(pos - 20));
+  return SendDatagramWithPacing(TurnSock, TurnTxBuf, pos, &TurnServerAddr);
+}
+
+void WebRtcSession::HandleTurnPacket(const uint8_t *pkt, size_t len) {
+  if (!pkt || len < 4) return;
+
+  // 1. Fast path: 4-byte TURN ChannelData (0x4000..0x7FFE)
+  if (pkt[0] >= 0x40 && pkt[0] <= 0x7F) {
+    uint16_t chan = r16(pkt + 0);
+    uint16_t clen = r16(pkt + 2);
+    if (4 + (size_t)clen > len) return;
+    int cidx = (int)chan - 0x4000;
+    if (cidx >= 0 && cidx < RemoteCandCount && RemoteCands[cidx].valid) {
+      struct sockaddr_in peer = RemoteCands[cidx].addr;
+      OnPeerPayload(pkt + 4, clen, &peer, true);
+    }
+    return;
+  }
+
+  // 2. STUN/TURN control responses and Data Indications (0x0017)
+  if (len < 20 || (pkt[0] & 0xC0) != 0x00 || r32(pkt + 4) != STUN_MAGIC_COOKIE) return;
+  uint16_t mtype = r16(pkt + 0);
+  uint16_t mlen  = r16(pkt + 2);
+
+  if (mtype == TURN_DATA_INDICATION) {
+    struct sockaddr_in peer = {};
+    bool has_peer = false;
+    const uint8_t *data_ptr = NULL;
+    uint16_t data_len = 0;
+    size_t off = 20;
+    while (off + 4 <= (size_t)(20 + mlen) && off + 4 <= len) {
+      uint16_t atype = r16(pkt + off);
+      uint16_t alen  = r16(pkt + off + 2);
+      off += 4;
+      if (off + alen > len) break;
+      if (atype == TURN_ATTR_XOR_PEER_ADDR) {
+        has_peer = ParseXorAddrAttr(pkt + off, alen, &peer, NULL, 0, NULL);
+      } else if (atype == TURN_ATTR_DATA) {
+        data_ptr = pkt + off;
+        data_len = alen;
+      }
+      off += (alen + 3) & ~3;
+    }
+    if (has_peer && data_ptr) {
+      int bind_idx = -1;
+      xSemaphoreTake(Lock, portMAX_DELAY);
+      int cidx = EnsureRemoteCandidateUnlocked(&peer, false, false, 100);
+      if (cidx >= 0 && !RemoteCands[cidx].turn_perm_sent &&
+          !IsNonPublicIpv4(ntohl(peer.sin_addr.s_addr))) {
+        bind_idx = cidx;
+      }
+      xSemaphoreGive(Lock);
+      if (bind_idx >= 0) {
+        TurnSendChannelBind(bind_idx);
+      }
+      OnPeerPayload(data_ptr, data_len, &peer, true);
+    }
+    return;
+  }
+
+  if (mtype == TURN_CHANBIND_RESPONSE) {
+    if (pkt[8] == 0xCB && pkt[9] < (uint8_t)RemoteCandCount) {
+      int cidx = pkt[9];
+      RemoteCands[cidx].turn_chan_bound = true;
+      Serial.printf("[WEBRTC] TURN ChannelBind 0x%04X active for cand #%d\n",
+                    (unsigned)RemoteCands[cidx].turn_chan, cidx + 1);
+    }
+    return;
+  }
+
+  if (mtype == TURN_REFRESH_RESPONSE) {
+    return;
+  }
+
+  if ((mtype & 0x0110) == 0x0110) {
+    int err_code = 0;
+    bool realm_changed = false;
+    bool nonce_updated = false;
+    size_t off = 20;
+    while (off + 4 <= (size_t)(20 + mlen) && off + 4 <= len) {
+      uint16_t atype = r16(pkt + off);
+      uint16_t alen  = r16(pkt + off + 2);
+      off += 4;
+      if (off + alen > len) break;
+      if (atype == STUN_ATTR_ERROR_CODE && alen >= 4) {
+        err_code = (pkt[off + 2] & 0x07) * 100 + pkt[off + 3];
+      } else if (atype == TURN_ATTR_REALM && alen < sizeof(TurnRealm)) {
+        if (strncmp(TurnRealm, (const char *)(pkt + off), alen) != 0 || TurnRealm[alen] != '\0') {
+          memcpy(TurnRealm, pkt + off, alen);
+          TurnRealm[alen] = '\0';
+          realm_changed = true;
+        }
+      } else if (atype == TURN_ATTR_NONCE && alen < sizeof(TurnNonce)) {
+        memcpy(TurnNonce, pkt + off, alen);
+        TurnNonce[alen] = '\0';
+        nonce_updated = true;
+      }
+      off += (alen + 3) & ~3;
+    }
+    Serial.printf("[WEBRTC] TURN error resp type=0x%04X code=%d\n", (unsigned)mtype, err_code);
+    if ((err_code == 438 || err_code == 401) && nonce_updated) {
+      if (realm_changed) ComputeTurnKey();
+      if (mtype == TURN_REFRESH_ERROR) {
+        TurnSendRefresh(600);
+      } else if (mtype == TURN_CHANBIND_ERROR && pkt[8] == 0xCB && pkt[9] < (uint8_t)RemoteCandCount) {
+        TurnSendChannelBind(pkt[9]);
+      }
+    }
+  }
 }
 
 bool WebRtcSession::DiscoverSrflx(const char *stun_host, uint16_t stun_port,
@@ -184,6 +636,24 @@ bool WebRtcSession::DiscoverSrflx(const char *stun_host, uint16_t stun_port,
   return false;
 }
 
+int WebRtcSession::EnsureRemoteCandidateUnlocked(const struct sockaddr_in *from, bool is_host, bool is_relay, uint32_t prio) {
+  if (!from) return -1;
+  int existing = FindRemoteCandidate(from);
+  if (existing >= 0) return existing;
+  if (RemoteCandCount >= WEBRTC_MAX_REMOTE_CANDS) return -1;
+
+  int idx = RemoteCandCount++;
+  RemoteCands[idx].addr = *from;
+  RemoteCands[idx].prio = prio;
+  RemoteCands[idx].is_host = is_host;
+  RemoteCands[idx].is_relay = is_relay;
+  RemoteCands[idx].turn_perm_sent = false;
+  RemoteCands[idx].turn_chan_bound = false;
+  RemoteCands[idx].turn_chan = 0;
+  RemoteCands[idx].valid = true;
+  return idx;
+}
+
 void WebRtcSession::AddRemoteCandidateFromLine(const char *line) {
   if (!line || RemoteCandCount >= WEBRTC_MAX_REMOTE_CANDS) return;
   const char *p = strstr(line, "candidate:");
@@ -207,25 +677,21 @@ void WebRtcSession::AddRemoteCandidateFromLine(const char *line) {
     return;  // Skip IPv6 or mDNS .local hostnames
   }
 
-  // Deduplicate
-  for (int i = 0; i < RemoteCandCount; i++) {
-    if (RemoteCands[i].addr.sin_addr.s_addr == inaddr.s_addr &&
-        ntohs(RemoteCands[i].addr.sin_port) == port) {
-      return;
-    }
-  }
-
   struct sockaddr_in sa = {};
   sa.sin_family = AF_INET;
   sa.sin_addr = inaddr;
   sa.sin_port = htons((uint16_t)port);
-  RemoteCands[RemoteCandCount].addr = sa;
-  RemoteCands[RemoteCandCount].prio = (uint32_t)prio;
-  RemoteCands[RemoteCandCount].is_host = (strcasecmp(typ, "host") == 0);
-  RemoteCands[RemoteCandCount].valid = true;
-  RemoteCandCount++;
-  Serial.printf("[WEBRTC] Added remote ICE candidate #%d: %s:%u (%s, prio=%lu)\n",
-                RemoteCandCount, ip_str, port, typ, prio);
+  if (FindRemoteCandidate(&sa) >= 0) {
+    return;
+  }
+
+  bool is_host = (strcasecmp(typ, "host") == 0);
+  bool is_relay = (strcasecmp(typ, "relay") == 0);
+  int idx = EnsureRemoteCandidateUnlocked(&sa, is_host, is_relay, (uint32_t)prio);
+  if (idx >= 0) {
+    Serial.printf("[WEBRTC] Added remote ICE candidate #%d: %s:%u (%s, prio=%lu)\n",
+                  idx + 1, ip_str, port, typ, prio);
+  }
 }
 
 int WebRtcSession::FindRemoteCandidate(const struct sockaddr_in *from) const {
@@ -240,8 +706,10 @@ int WebRtcSession::FindRemoteCandidate(const struct sockaddr_in *from) const {
   return -1;
 }
 
-void WebRtcSession::SendStunBindingRequest(const struct sockaddr_in *dst, bool use_candidate) {
-  if (UdpSock < 0 || !dst || !RemoteUfrag[0] || !RemotePwd[0]) return;
+void WebRtcSession::SendStunBindingRequest(const struct sockaddr_in *dst, bool use_candidate, bool via_turn) {
+  if (!dst || !RemoteUfrag[0] || !RemotePwd[0]) return;
+  if (!via_turn && UdpSock < 0) return;
+  if (via_turn && (!TurnAllocated || TurnSock < 0)) return;
 
   uint8_t pkt[256];
   w16(pkt + 0, STUN_BINDING_REQUEST);
@@ -257,10 +725,10 @@ void WebRtcSession::SendStunBindingRequest(const struct sockaddr_in *dst, bool u
   memcpy(pkt + pos, uname, ulen); pos += ulen;
   while (pos & 3) pkt[pos++] = 0;
 
-  // PRIORITY
+  // PRIORITY (lower priority for relay checks than direct checks per RFC 8445)
   w16(pkt + pos, STUN_ATTR_PRIORITY); pos += 2;
   w16(pkt + pos, 4); pos += 2;
-  w32(pkt + pos, 1853824767UL); pos += 4;
+  w32(pkt + pos, via_turn ? 16777215UL : 1853824767UL); pos += 4;
 
   // ICE-CONTROLLING (8-byte tie-breaker)
   w16(pkt + pos, STUN_ATTR_ICE_CONTROLLING); pos += 2;
@@ -289,13 +757,30 @@ void WebRtcSession::SendStunBindingRequest(const struct sockaddr_in *dst, bool u
   w16(pkt + pos, 4); pos += 2;
   w32(pkt + pos, fp); pos += 4;
 
-  sendto(UdpSock, pkt, pos, 0, (const struct sockaddr *)dst, sizeof(*dst));
+  if (via_turn) {
+    TurnSendToAddr(dst, pkt, pos);
+  } else {
+    sendto(UdpSock, pkt, pos, 0, (const struct sockaddr *)dst, sizeof(*dst));
+  }
 }
 
-void WebRtcSession::HandleStunPacket(const uint8_t *pkt, size_t len, const struct sockaddr_in *from) {
-  if (len < 20) return;
+void WebRtcSession::HandleStunPacket(const uint8_t *pkt, size_t len, const struct sockaddr_in *from, bool via_turn) {
+  if (len < 20 || !from) return;
   uint16_t mtype = r16(pkt);
   if (mtype == STUN_BINDING_REQUEST) {
+    // Check whether remote peer explicitly included USE-CANDIDATE
+    bool peer_use_cand = false;
+    uint16_t mlen = r16(pkt + 2);
+    size_t off = 20;
+    while (off + 4 <= (size_t)(20 + mlen) && off + 4 <= len) {
+      uint16_t atype = r16(pkt + off);
+      uint16_t alen  = r16(pkt + off + 2);
+      off += 4;
+      if (off + alen > len) break;
+      if (atype == STUN_ATTR_USE_CANDIDATE) peer_use_cand = true;
+      off += (alen + 3) & ~3;
+    }
+
     // Reply with STUN Binding Success Response + XOR-MAPPED-ADDRESS + MESSAGE-INTEGRITY + FINGERPRINT
     uint8_t resp[128];
     w16(resp + 0, STUN_BINDING_RESPONSE);
@@ -304,14 +789,7 @@ void WebRtcSession::HandleStunPacket(const uint8_t *pkt, size_t len, const struc
     size_t pos = 20;
 
     // XOR-MAPPED-ADDRESS
-    w16(resp + pos, STUN_ATTR_XOR_MAPPED); pos += 2;
-    w16(resp + pos, 8); pos += 2;
-    resp[pos++] = 0x00;
-    resp[pos++] = 0x01;  // IPv4
-    uint16_t xport = ntohs(from->sin_port) ^ (uint16_t)(STUN_MAGIC_COOKIE >> 16);
-    uint32_t xip   = ntohl(from->sin_addr.s_addr) ^ STUN_MAGIC_COOKIE;
-    w16(resp + pos, xport); pos += 2;
-    w32(resp + pos, xip);   pos += 4;
+    pos = WriteXorAddrAttr(resp, pos, STUN_ATTR_XOR_MAPPED, from);
 
     // MESSAGE-INTEGRITY (HMAC-SHA1 with LocalPwd)
     w16(resp + 2, (uint16_t)((pos - 20) + 24));
@@ -328,20 +806,58 @@ void WebRtcSession::HandleStunPacket(const uint8_t *pkt, size_t len, const struc
     w16(resp + pos, 4); pos += 2;
     w32(resp + pos, fp); pos += 4;
 
-    sendto(UdpSock, resp, pos, 0, (const struct sockaddr *)from, sizeof(*from));
+    if (via_turn) {
+      TurnSendToAddr(from, resp, pos);
+    } else {
+      sendto(UdpSock, resp, pos, 0, (const struct sockaddr *)from, sizeof(*from));
+    }
 
-    if (!IceNominated) {
-      PeerAddr = *from;
-      HasPeerAddr = true;
-      char ip_buf[20];
-      uint32_t ip = ntohl(from->sin_addr.s_addr);
-      snprintf(ip_buf, sizeof(ip_buf), "%u.%u.%u.%u",
-               (unsigned)((ip >> 24) & 0xFF), (unsigned)((ip >> 16) & 0xFF),
-               (unsigned)((ip >> 8) & 0xFF),  (unsigned)(ip & 0xFF));
-      Serial.printf("[WEBRTC] ICE peer latched via STUN req: %s:%u\n", ip_buf, (unsigned)ntohs(from->sin_port));
-      if (RemoteUfrag[0]) {
+    // Register peer-reflexive candidate if new
+    int bind_idx = -1;
+    xSemaphoreTake(Lock, portMAX_DELAY);
+    int cidx = EnsureRemoteCandidateUnlocked(from, false, false, 100);
+    if (via_turn && cidx >= 0 && !RemoteCands[cidx].turn_perm_sent &&
+        !IsNonPublicIpv4(ntohl(from->sin_addr.s_addr))) {
+      bind_idx = cidx;
+    }
+    xSemaphoreGive(Lock);
+    if (bind_idx >= 0) {
+      TurnSendChannelBind(bind_idx);
+    }
+
+    char ip_buf[20];
+    uint32_t ip = ntohl(from->sin_addr.s_addr);
+    snprintf(ip_buf, sizeof(ip_buf), "%u.%u.%u.%u",
+             (unsigned)((ip >> 24) & 0xFF), (unsigned)((ip >> 16) & 0xFF),
+             (unsigned)((ip >> 8) & 0xFF),  (unsigned)(ip & 0xFF));
+
+    if (!via_turn && !IceCfg.relay_only) {
+      // Direct UDP path works! Prefer direct LAN/srflx immediately over any un-nominated TURN path
+      if (!IceNominated) {
+        PeerAddr = *from;
+        PeerViaTurn = false;
+        HasPeerAddr = true;
+        Serial.printf("[WEBRTC] ICE peer latched DIRECT via STUN req: %s:%u\n", ip_buf, (unsigned)ntohs(from->sin_port));
+        if (RemoteUfrag[0]) {
+          IceNominated = true;
+          SendStunBindingRequest(from, true, false);
+        }
+      }
+    } else if (via_turn) {
+      // Relay path works! Give direct LAN/P2P an 800ms head-start unless relay_only or peer already nominated
+      if (!HasPeerAddr) {
+        PeerAddr = *from;
+        PeerViaTurn = true;
+        HasPeerAddr = true;
+      }
+      bool ready_to_nominate_turn = IceCfg.relay_only || peer_use_cand || ((millis() - StartMs) >= 800);
+      if (!IceNominated && RemoteUfrag[0] && ready_to_nominate_turn) {
+        PeerAddr = *from;
+        PeerViaTurn = true;
+        HasPeerAddr = true;
         IceNominated = true;
-        SendStunBindingRequest(from, true);
+        Serial.printf("[WEBRTC] ICE peer NOMINATED via TURN RELAY: %s:%u\n", ip_buf, (unsigned)ntohs(from->sin_port));
+        SendStunBindingRequest(from, true, true);
       }
     }
   } else if (mtype == STUN_BINDING_RESPONSE) {
@@ -350,24 +866,68 @@ void WebRtcSession::HandleStunPacket(const uint8_t *pkt, size_t len, const struc
     if (cidx < 0) {
       return;
     }
-    if (!IceNominated) {
+    char ip_buf[20];
+    uint32_t ip = ntohl(from->sin_addr.s_addr);
+    snprintf(ip_buf, sizeof(ip_buf), "%u.%u.%u.%u",
+             (unsigned)((ip >> 24) & 0xFF), (unsigned)((ip >> 16) & 0xFF),
+             (unsigned)((ip >> 8) & 0xFF),  (unsigned)(ip & 0xFF));
+
+    if (!via_turn && !IceCfg.relay_only) {
+      if (!IceNominated) {
+        PeerAddr = *from;
+        PeerViaTurn = false;
+        HasPeerAddr = true;
+        IceNominated = true;
+        SendStunBindingRequest(&PeerAddr, true, false);
+        Serial.printf("[WEBRTC] ICE DIRECT check SUCCEEDED & NOMINATED %s:%u!\n",
+                      ip_buf, (unsigned)ntohs(from->sin_port));
+      }
+    } else if (via_turn) {
+      if (!HasPeerAddr) {
+        PeerAddr = *from;
+        PeerViaTurn = true;
+        HasPeerAddr = true;
+      }
+      if (!IceNominated && (IceCfg.relay_only || (millis() - StartMs) >= 800)) {
+        PeerAddr = *from;
+        PeerViaTurn = true;
+        HasPeerAddr = true;
+        IceNominated = true;
+        SendStunBindingRequest(&PeerAddr, true, true);
+        Serial.printf("[WEBRTC] ICE TURN RELAY check SUCCEEDED & NOMINATED %s:%u!\n",
+                      ip_buf, (unsigned)ntohs(from->sin_port));
+      }
+    }
+  }
+}
+
+void WebRtcSession::OnPeerPayload(const uint8_t *pkt, size_t len, const struct sockaddr_in *from, bool via_turn) {
+  if (!pkt || len == 0 || !from) return;
+  uint8_t b0 = pkt[0];
+  if (b0 <= 3) {
+    HandleStunPacket(pkt, len, from, via_turn);
+  } else if (b0 >= 20 && b0 <= 63) {
+    // DTLS packet: latch PeerAddr + path (direct vs TURN) to whichever transport the peer chose for DTLS!
+    if (via_turn || !IceCfg.relay_only) {
       PeerAddr = *from;
+      PeerViaTurn = via_turn;
       HasPeerAddr = true;
       IceNominated = true;
-      SendStunBindingRequest(&PeerAddr, true);  // Regular nomination of ONLY this single winning pair
-      char ip_buf[20];
-      uint32_t ip = ntohl(from->sin_addr.s_addr);
-      snprintf(ip_buf, sizeof(ip_buf), "%u.%u.%u.%u",
-               (unsigned)((ip >> 24) & 0xFF), (unsigned)((ip >> 16) & 0xFF),
-               (unsigned)((ip >> 8) & 0xFF),  (unsigned)(ip & 0xFF));
-      Serial.printf("[WEBRTC] ICE connectivity check SUCCEEDED & NOMINATED %s:%u!\n",
-                    ip_buf, (unsigned)ntohs(from->sin_port));
+      WebRtcDtlsOnPacket(&Dtls, pkt, len);
+    }
+  } else if (b0 >= 128 && b0 <= 191 && len >= 8) {
+    // RTCP/SRTCP: check for PLI (PT=206, FMT=1) or FIR (PT=206, FMT=4) -> force immediate IDR
+    uint8_t pt = pkt[1];
+    uint8_t fmt = b0 & 0x1F;
+    if (pt == 206 && (fmt == 1 || fmt == 4)) {
+      ForceIdr = true;
     }
   }
 }
 
 void WebRtcSession::OnRequest(const char *req_id, uint32_t fps, uint32_t ttl_sec,
-                              const char *stun_host, uint16_t stun_port) {
+                              const WebRtcIceConfig *ice_cfg) {
+  (void)fps;
   if (!Identity.initialized) {
     Init(OfferCb, OfferCbCtx);
   }
@@ -387,9 +947,15 @@ void WebRtcSession::OnRequest(const char *req_id, uint32_t fps, uint32_t ttl_sec
   // Uncap beyond Prusa App's conservative 12 fps hint: target up to 30 fps on ESP32-S3 dual-core PIE
   TargetFps = 30;
   TtlSec = (ttl_sec >= 10 && ttl_sec <= 3600) ? ttl_sec : 300;
-  strncpy(StunHost, (stun_host && stun_host[0]) ? stun_host : "stun1.l.google.com", sizeof(StunHost) - 1);
-  StunHost[sizeof(StunHost) - 1] = '\0';
-  StunPort = (stun_port != 0) ? stun_port : 3478;
+  memset(&IceCfg, 0, sizeof(IceCfg));
+  if (ice_cfg) {
+    IceCfg = *ice_cfg;
+  }
+  if (!IceCfg.stun_host[0]) {
+    strncpy(IceCfg.stun_host, "stun1.l.google.com", sizeof(IceCfg.stun_host) - 1);
+    IceCfg.stun_port = 3478;
+    IceCfg.has_stun = true;
+  }
 
   GenRandomAlnum(LocalUfrag, 8);
   GenRandomAlnum(LocalPwd, 24);
@@ -397,7 +963,10 @@ void WebRtcSession::OnRequest(const char *req_id, uint32_t fps, uint32_t ttl_sec
   RemotePwd[0] = '\0';
   RemoteCandCount = 0;
   HasPeerAddr = false;
+  PeerViaTurn = false;
   IceNominated = false;
+  TurnAllocated = false;
+  HasTurnKey = false;
   SrtpStarted = false;
   ForceIdr = true;
   YuvStarted = false;
@@ -487,21 +1056,43 @@ void WebRtcSession::TaskLoop() {
   int flags = fcntl(UdpSock, F_GETFL, 0);
   fcntl(UdpSock, F_SETFL, flags | O_NONBLOCK);
 
-  // Discover srflx candidate via STUN
+  // Discover srflx candidate via STUN + allocate cloud relay candidate via RFC 5766 TURN-UDP
   char srflx_ip[24] = {0};
   uint16_t srflx_port = 0;
-  bool has_srflx = DiscoverSrflx(StunHost, StunPort, srflx_ip, sizeof(srflx_ip), &srflx_port);
-  String local_ip = WiFi.localIP().toString();
-  Serial.printf("[WEBRTC] Local UDP %s:%u, srflx=%s:%u (ok=%d)\n",
-                local_ip.c_str(), (unsigned)LocalPort, srflx_ip, (unsigned)srflx_port, (int)has_srflx);
+  bool has_srflx = false;
+  if (!IceCfg.relay_only) {
+    has_srflx = DiscoverSrflx(IceCfg.stun_host, IceCfg.stun_port, srflx_ip, sizeof(srflx_ip), &srflx_port);
+  }
+  char turn_mapped_ip[24] = {0};
+  uint16_t turn_mapped_port = 0;
+  bool has_turn_relay = TurnAllocate(turn_mapped_ip, sizeof(turn_mapped_ip), &turn_mapped_port);
+  if (!has_srflx && !IceCfg.relay_only && turn_mapped_ip[0] && turn_mapped_port != 0) {
+    // Note: turn_mapped_ip is TurnSock's NAT mapping; only use it as raddr metadata for relay
+  }
+  if (has_turn_relay) {
+    TurnTxBuf = (uint8_t *)heap_caps_malloc(TURN_TX_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
 
-  // Build SDP Offer (H.264 Constrained Baseline Level 3.0, video sendonly, rtcp-mux, actpass)
+  String local_ip = WiFi.localIP().toString();
+  Serial.printf("[WEBRTC] Local UDP %s:%u, srflx=%s:%u (ok=%d), relay=%s:%u (ok=%d, relay_only=%d)\n",
+                local_ip.c_str(), (unsigned)LocalPort,
+                srflx_ip, (unsigned)srflx_port, (int)has_srflx,
+                RelayIp, (unsigned)RelayPort, (int)has_turn_relay, (int)IceCfg.relay_only);
+
+  // Reset StartMs after STUN/TURN allocation so ICE check timers start from actual Offer transmission
+  StartMs = millis();
+
+  // Build SDP Offer (H.264 Constrained Baseline, video sendonly, rtcp-mux, actpass, 3-tier ICE)
   char *sdp = (char *)heap_caps_malloc(2048, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!sdp) {
+    if (TurnAllocated && TurnSock >= 0) { TurnSendRefresh(0); close(TurnSock); TurnSock = -1; }
+    if (TurnTxBuf) { free(TurnTxBuf); TurnTxBuf = NULL; }
     close(UdpSock); UdpSock = -1;
     Active = false;
     return;
   }
+  const char *sdp_c_ip = (IceCfg.relay_only && has_turn_relay) ? RelayIp : local_ip.c_str();
+  unsigned int sdp_m_port = (IceCfg.relay_only && has_turn_relay) ? (unsigned)RelayPort : (unsigned)LocalPort;
   int slen = snprintf(sdp, 2048,
     "v=0\r\n"
     "o=- %lu 2 IN IP4 %s\r\n"
@@ -525,19 +1116,31 @@ void WebRtcSession::TaskLoop() {
     "a=rtcp-fb:96 nack\r\n"
     "a=rtcp-fb:96 nack pli\r\n"
     "a=ssrc:%lu cname:prusacam\r\n"
-    "a=ssrc:%lu msid:prusacam video0\r\n"
-    "a=candidate:1 1 udp 2122260223 %s %u typ host\r\n",
-    (unsigned long)Ssrc, local_ip.c_str(),
-    (unsigned)LocalPort, local_ip.c_str(),
+    "a=ssrc:%lu msid:prusacam video0\r\n",
+    (unsigned long)Ssrc, sdp_c_ip,
+    sdp_m_port, sdp_c_ip,
     LocalUfrag, LocalPwd,
     Identity.fingerprint_str,
-    (unsigned long)Ssrc, (unsigned long)Ssrc,
-    local_ip.c_str(), (unsigned)LocalPort);
+    (unsigned long)Ssrc, (unsigned long)Ssrc);
 
-  if (has_srflx && slen > 0 && slen < 1800) {
+  if (!IceCfg.relay_only && slen > 0 && slen < 1700) {
+    slen += snprintf(sdp + slen, 2048 - slen,
+      "a=candidate:1 1 udp 2122260223 %s %u typ host\r\n",
+      local_ip.c_str(), (unsigned)LocalPort);
+  }
+  if (!IceCfg.relay_only && has_srflx && slen > 0 && slen < 1800) {
     slen += snprintf(sdp + slen, 2048 - slen,
       "a=candidate:2 1 udp 1686052607 %s %u typ srflx raddr %s rport %u\r\n",
       srflx_ip, (unsigned)srflx_port, local_ip.c_str(), (unsigned)LocalPort);
+  }
+  if (has_turn_relay && slen > 0 && slen < 1920) {
+    const char *raddr = IceCfg.relay_only ? "0.0.0.0" :
+                        (turn_mapped_ip[0] ? turn_mapped_ip : (has_srflx ? srflx_ip : local_ip.c_str()));
+    unsigned int rport = IceCfg.relay_only ? 0U :
+                         (turn_mapped_port ? (unsigned)turn_mapped_port : (has_srflx ? (unsigned)srflx_port : (unsigned)LocalPort));
+    slen += snprintf(sdp + slen, 2048 - slen,
+      "a=candidate:3 1 udp 16777215 %s %u typ relay raddr %s rport %u\r\n",
+      RelayIp, (unsigned)RelayPort, raddr, rport);
   }
   if (slen > 0 && slen < 2000) {
     snprintf(sdp + slen, 2048 - slen, "a=end-of-candidates\r\n");
@@ -546,6 +1149,8 @@ void WebRtcSession::TaskLoop() {
   // Initialize DTLS & FrameBuf before sending Offer
   if (!WebRtcDtlsInit(&Dtls, &Identity, StaticSendToPeer, this)) {
     free(sdp);
+    if (TurnAllocated && TurnSock >= 0) { TurnSendRefresh(0); close(TurnSock); TurnSock = -1; }
+    if (TurnTxBuf) { free(TurnTxBuf); TurnTxBuf = NULL; }
     close(UdpSock); UdpSock = -1;
     Active = false;
     return;
@@ -567,49 +1172,89 @@ void WebRtcSession::TaskLoop() {
   while (!StopRequested && (millis() - StartMs) < (TtlSec * 1000UL)) {
     uint32_t now = millis();
 
-    // Receive all pending UDP packets
+    // 1. Open TURN permissions & 4-byte ChannelData bindings immediately for any newly arrived public candidates
+    if (TurnAllocated && RemoteCandCount > 0) {
+      int pending_binds[WEBRTC_MAX_REMOTE_CANDS];
+      int pending_cnt = 0;
+      xSemaphoreTake(Lock, portMAX_DELAY);
+      for (int i = 0; i < RemoteCandCount; i++) {
+        if (RemoteCands[i].valid && !RemoteCands[i].turn_perm_sent) {
+          RemoteCands[i].turn_perm_sent = true;
+          uint32_t hip = ntohl(RemoteCands[i].addr.sin_addr.s_addr);
+          if (!IsNonPublicIpv4(hip)) {
+            pending_binds[pending_cnt++] = i;
+          }
+        }
+      }
+      xSemaphoreGive(Lock);
+      for (int k = 0; k < pending_cnt; k++) {
+        TurnSendChannelBind(pending_binds[k]);
+      }
+    }
+
+    // 2. Receive all pending direct UDP packets (host + srflx)
     for (int iter = 0; iter < 8; iter++) {
       struct sockaddr_in from;
       socklen_t flen = sizeof(from);
       int n = recvfrom(UdpSock, rx_buf, 2048, 0, (struct sockaddr *)&from, &flen);
       if (n <= 0) break;
+      OnPeerPayload(rx_buf, (size_t)n, &from, false);
+    }
 
-      uint8_t b0 = rx_buf[0];
-      if (b0 <= 3) {
-        // STUN packet (RFC 7983)
-        HandleStunPacket(rx_buf, (size_t)n, &from);
-      } else if (b0 >= 20 && b0 <= 63) {
-        // DTLS packet: always latch PeerAddr to the address actively sending DTLS!
-        PeerAddr = from;
-        HasPeerAddr = true;
-        IceNominated = true;
-        WebRtcDtlsOnPacket(&Dtls, rx_buf, (size_t)n);
-      } else if (b0 >= 128 && b0 <= 191 && n >= 8) {
-        // RTCP/SRTCP: check for PLI (PT=206, FMT=1) or FIR (PT=206, FMT=4) -> force immediate IDR
-        uint8_t pt = rx_buf[1];
-        uint8_t fmt = b0 & 0x1F;
-        if (pt == 206 && (fmt == 1 || fmt == 4)) {
-          ForceIdr = true;
+    // 3. Receive all pending TURN relay packets (ChannelData, Data Indication, ChannelBind/Refresh ACKs)
+    if (TurnAllocated && TurnSock >= 0) {
+      for (int iter = 0; iter < 8; iter++) {
+        struct sockaddr_in from;
+        socklen_t flen = sizeof(from);
+        int n = recvfrom(TurnSock, rx_buf, 2048, 0, (struct sockaddr *)&from, &flen);
+        if (n <= 0) break;
+        HandleTurnPacket(rx_buf, (size_t)n);
+      }
+
+      // Periodic RFC 5766 TURN allocation + active channel refresh every 4 minutes (lifetime = 10 min)
+      if (now - LastTurnRefreshMs >= 240000UL) {
+        LastTurnRefreshMs = now;
+        TurnSendRefresh(600);
+        if (PeerViaTurn && HasPeerAddr) {
+          int active_idx = FindRemoteCandidate(&PeerAddr);
+          if (active_idx >= 0) {
+            TurnSendChannelBind(active_idx);
+          }
         }
       }
     }
 
-    // Periodic ICE connectivity checks (regular nomination: check first without USE-CANDIDATE, prefer host)
+    // 4. Periodic 3-tier ICE connectivity checks: Tier 1 = host LAN (0ms), Tier 2 = srflx P2P (500ms), Tier 3 = TURN relay (800ms)
     if (!IceNominated && RemoteCandCount > 0 && RemoteUfrag[0] && (now - LastStunCheckMs >= 300)) {
       xSemaphoreTake(Lock, portMAX_DELAY);
       LastStunCheckMs = now;
-      // Check host candidates first; only probe non-host after 900 ms if host hasn't answered
       bool has_host = false;
-      for (int i = 0; i < RemoteCandCount; i++) {
-        if (RemoteCands[i].valid && RemoteCands[i].is_host) {
-          has_host = true;
-          SendStunBindingRequest(&RemoteCands[i].addr, false);
+      if (!IceCfg.relay_only) {
+        for (int i = 0; i < RemoteCandCount; i++) {
+          if (RemoteCands[i].valid && RemoteCands[i].is_host) {
+            has_host = true;
+            SendStunBindingRequest(&RemoteCands[i].addr, false, false);
+          }
+        }
+        if (!has_host || (now - StartMs >= 500)) {
+          for (int i = 0; i < RemoteCandCount; i++) {
+            if (RemoteCands[i].valid && !RemoteCands[i].is_host) {
+              SendStunBindingRequest(&RemoteCands[i].addr, false, false);
+            }
+          }
         }
       }
-      if (!has_host || (now - StartMs >= 900)) {
-        for (int i = 0; i < RemoteCandCount; i++) {
-          if (RemoteCands[i].valid && !RemoteCands[i].is_host) {
-            SendStunBindingRequest(&RemoteCands[i].addr, false);
+      if (TurnAllocated && (IceCfg.relay_only || (now - StartMs >= 800) || (!has_host && (now - StartMs >= 400)))) {
+        if (HasPeerAddr && PeerViaTurn && !IceNominated) {
+          // A remote peer already proved reachability through our TURN relay during the 800ms direct window -> nominate now!
+          IceNominated = true;
+          SendStunBindingRequest(&PeerAddr, true, true);
+          Serial.println(F("[WEBRTC] Nominating pre-verified TURN RELAY peer after direct grace window"));
+        } else {
+          for (int i = 0; i < RemoteCandCount; i++) {
+            if (RemoteCands[i].valid && !IsNonPublicIpv4(ntohl(RemoteCands[i].addr.sin_addr.s_addr))) {
+              SendStunBindingRequest(&RemoteCands[i].addr, false, true);
+            }
           }
         }
       }
@@ -768,6 +1413,12 @@ void WebRtcSession::TaskLoop() {
   if (rx_buf) free(rx_buf);
   if (FrameBuf) { free(FrameBuf); FrameBuf = NULL; }
   WebRtcDtlsFree(&Dtls);
+  if (TurnAllocated && TurnSock >= 0) {
+    TurnSendRefresh(0);  // Explicitly release relay port on Prusa TURN server
+  }
+  if (TurnSock >= 0) { close(TurnSock); TurnSock = -1; }
+  TurnAllocated = false;
+  if (TurnTxBuf) { free(TurnTxBuf); TurnTxBuf = NULL; }
   if (UdpSock >= 0) { close(UdpSock); UdpSock = -1; }
   Active = false;
   TaskHandle = NULL;

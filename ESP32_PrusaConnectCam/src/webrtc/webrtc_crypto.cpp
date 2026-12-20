@@ -3,9 +3,19 @@
 #include <string.h>
 #include <stdio.h>
 #include <esp_random.h>
+#include <esp_rom_md5.h>
 
 void WebRtcCryptoRandom(uint8_t *out, size_t len) {
   esp_fill_random(out, len);
+}
+
+void WebRtcMd5(const uint8_t *data, size_t len, uint8_t out16[16]) {
+  md5_context_t ctx;
+  esp_rom_md5_init(&ctx);
+  if (len > 0 && data) {
+    esp_rom_md5_update(&ctx, data, (uint32_t)len);
+  }
+  esp_rom_md5_final(out16, &ctx);
 }
 
 bool WebRtcSha256(const uint8_t *data, size_t len, uint8_t out32[32]) {

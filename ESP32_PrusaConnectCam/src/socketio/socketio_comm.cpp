@@ -654,15 +654,45 @@ void SocketIoComm::HandleAck(const SioPacket *i_packet) {
  * @param size_t - data length
  * @return none
  */
-struct StunExtractCtx {
-  char host[64];
-  uint16_t port;
-  bool found;
+struct IceServerParseTmp {
+  bool has_stun;
+  char stun_host[64];
+  uint16_t stun_port;
+  bool has_turn;
+  char turn_host[64];
+  uint16_t turn_port;
 };
+
+static void CleanIceHostPort(const char *raw, uint32_t ep_port, char *out_host, size_t host_cap, uint16_t *out_port) {
+  const char *p = raw ? raw : "";
+  if (strncasecmp(p, "turns:", 6) == 0) p += 6;
+  else if (strncasecmp(p, "turn:", 5) == 0) p += 5;
+  else if (strncasecmp(p, "stuns:", 6) == 0) p += 6;
+  else if (strncasecmp(p, "stun:", 5) == 0) p += 5;
+  while (*p == '/') p++;
+
+  // Strip optional ?transport=udp query suffix and optional :port suffix
+  const char *q = strchr(p, '?');
+  size_t end_len = q ? (size_t)(q - p) : strlen(p);
+  uint16_t parsed_port = (uint16_t)ep_port;
+
+  const char *colon = (const char *)memchr(p, ':', end_len);
+  if (colon) {
+    unsigned int pnum = 0;
+    if (sscanf(colon + 1, "%u", &pnum) == 1 && pnum > 0 && pnum <= 65535) {
+      if (parsed_port == 0) parsed_port = (uint16_t)pnum;
+    }
+    end_len = (size_t)(colon - p);
+  }
+  if (end_len >= host_cap) end_len = host_cap - 1;
+  memcpy(out_host, p, end_len);
+  out_host[end_len] = '\0';
+  *out_port = (parsed_port != 0) ? parsed_port : 3478;
+}
 
 static bool SocketIoComm_DecodeIceEndpointCb(pb_istream_t *stream, const pb_field_t *field, void **arg) {
   (void)field;
-  StunExtractCtx *ctx = (StunExtractCtx *)(*arg);
+  IceServerParseTmp *tmp = (IceServerParseTmp *)(*arg);
   camera_protocol_IceEndpoint ep = camera_protocol_IceEndpoint_init_zero;
   char addr[128] = {0};
   SioPbStringBuffer addr_buf = { addr, sizeof(addr) };
@@ -670,24 +700,57 @@ static bool SocketIoComm_DecodeIceEndpointCb(pb_istream_t *stream, const pb_fiel
   if (!pb_decode(stream, camera_protocol_IceEndpoint_fields, &ep)) {
     return false;
   }
-  if (ctx && !ctx->found &&
-      ep.scheme_type == camera_protocol_SchemeType_SCHEME_TYPE_STUN &&
-      ep.transport_protocol == camera_protocol_TransportProtocol_TRANSPORT_PROTOCOL_UDP &&
-      (ep.port == 3478 || ep.port == 19302)) {
-    strncpy(ctx->host, addr, sizeof(ctx->host) - 1);
-    ctx->host[sizeof(ctx->host) - 1] = '\0';
-    ctx->port = (uint16_t)ep.port;
-    ctx->found = true;
+  if (!tmp || !addr[0]) {
+    return true;
+  }
+  bool is_udp = (ep.transport_protocol == camera_protocol_TransportProtocol_TRANSPORT_PROTOCOL_UDP ||
+                 ep.transport_protocol == camera_protocol_TransportProtocol_TRANSPORT_PROTOCOL_UNDEFINED);
+  if (is_udp && ep.scheme_type == camera_protocol_SchemeType_SCHEME_TYPE_STUN && !tmp->has_stun) {
+    CleanIceHostPort(addr, ep.port, tmp->stun_host, sizeof(tmp->stun_host), &tmp->stun_port);
+    if (tmp->stun_host[0]) tmp->has_stun = true;
+  } else if (is_udp && ep.scheme_type == camera_protocol_SchemeType_SCHEME_TYPE_TURN && !tmp->has_turn) {
+    CleanIceHostPort(addr, ep.port, tmp->turn_host, sizeof(tmp->turn_host), &tmp->turn_port);
+    if (tmp->turn_host[0]) tmp->has_turn = true;
   }
   return true;
 }
 
 static bool SocketIoComm_DecodeIceServerCb(pb_istream_t *stream, const pb_field_t *field, void **arg) {
   (void)field;
+  WebRtcIceConfig *ice_cfg = (WebRtcIceConfig *)(*arg);
+  IceServerParseTmp tmp = {};
+  char user[128] = {0};
+  char pass[128] = {0};
+  SioPbStringBuffer user_buf = { user, sizeof(user) };
+  SioPbStringBuffer pass_buf = { pass, sizeof(pass) };
+
   camera_protocol_IceServer srv = camera_protocol_IceServer_init_zero;
   srv.endpoints.funcs.decode = SocketIoComm_DecodeIceEndpointCb;
-  srv.endpoints.arg = *arg;
-  return pb_decode(stream, camera_protocol_IceServer_fields, &srv);
+  srv.endpoints.arg = &tmp;
+  SioPbSetDecodeStringTrunc(&srv.username, &user_buf);
+  SioPbSetDecodeStringTrunc(&srv.credential, &pass_buf);
+  if (!pb_decode(stream, camera_protocol_IceServer_fields, &srv)) {
+    return false;
+  }
+  if (ice_cfg) {
+    if (tmp.has_stun && !ice_cfg->has_stun) {
+      strncpy(ice_cfg->stun_host, tmp.stun_host, sizeof(ice_cfg->stun_host) - 1);
+      ice_cfg->stun_host[sizeof(ice_cfg->stun_host) - 1] = '\0';
+      ice_cfg->stun_port = tmp.stun_port;
+      ice_cfg->has_stun = true;
+    }
+    if (tmp.has_turn && !ice_cfg->has_turn && user[0] != '\0') {
+      strncpy(ice_cfg->turn_host, tmp.turn_host, sizeof(ice_cfg->turn_host) - 1);
+      ice_cfg->turn_host[sizeof(ice_cfg->turn_host) - 1] = '\0';
+      ice_cfg->turn_port = tmp.turn_port;
+      strncpy(ice_cfg->turn_user, user, sizeof(ice_cfg->turn_user) - 1);
+      ice_cfg->turn_user[sizeof(ice_cfg->turn_user) - 1] = '\0';
+      strncpy(ice_cfg->turn_pass, pass, sizeof(ice_cfg->turn_pass) - 1);
+      ice_cfg->turn_pass[sizeof(ice_cfg->turn_pass) - 1] = '\0';
+      ice_cfg->has_turn = true;
+    }
+  }
+  return true;
 }
 
 bool SocketIoComm::QueueWebRtcOfferCb(const char *i_req_id, const char *i_sdp, void *i_ctx) {
@@ -742,7 +805,7 @@ void SocketIoComm::HandleWebRtc(const SioPacket *i_packet, const uint8_t *i_data
   sdp_cand[0] = '\0';
   char sdp_mid[64] = {0};
   char req_id[64] = {0};
-  StunExtractCtx stun_ctx = {};
+  WebRtcIceConfig ice_cfg = {};
 
   SioPbStringBuffer cand_buf = { sdp_cand, 4096 };
   SioPbStringBuffer mid_buf = { sdp_mid, sizeof(sdp_mid) };
@@ -753,7 +816,7 @@ void SocketIoComm::HandleWebRtc(const SioPacket *i_packet, const uint8_t *i_data
   SioPbSetDecodeStringTrunc(&msg.sdp.candidate, &cand_buf);
   SioPbSetDecodeStringTrunc(&msg.sdp.mid, &mid_buf);
   msg.ice_configuration.ice_servers.funcs.decode = SocketIoComm_DecodeIceServerCb;
-  msg.ice_configuration.ice_servers.arg = &stun_ctx;
+  msg.ice_configuration.ice_servers.arg = &ice_cfg;
 
   pb_istream_t stream = pb_istream_from_buffer(i_data, i_length);
   if (!pb_decode(&stream, camera_protocol_WebRtc_fields, &msg)) {
@@ -775,7 +838,18 @@ void SocketIoComm::HandleWebRtc(const SioPacket *i_packet, const uint8_t *i_data
   } else if (msg.message_type == camera_protocol_WebRtcMsgType_WEBRTC_MSG_TYPE_REQUEST) {
     uint32_t fps = msg.has_video_settings ? msg.video_settings.video_fps : 12;
     uint32_t ttl = msg.has_video_settings ? msg.video_settings.ttl : 300;
-    SystemWebRtc.OnRequest(req_id, fps, ttl, stun_ctx.found ? stun_ctx.host : "stun1.l.google.com", stun_ctx.found ? stun_ctx.port : 3478);
+    if (!ice_cfg.has_stun) {
+      strncpy(ice_cfg.stun_host, ice_cfg.has_turn ? ice_cfg.turn_host : "stun1.l.google.com", sizeof(ice_cfg.stun_host) - 1);
+      ice_cfg.stun_port = ice_cfg.has_turn ? ice_cfg.turn_port : 3478;
+      ice_cfg.has_stun = true;
+    }
+    ice_cfg.relay_only = (msg.has_ice_configuration &&
+                          msg.ice_configuration.ice_transport_policy == camera_protocol_IceTransportPolicy_POLICY_RELAY);
+    Serial.printf("[WEBRTC] ICE cfg: stun=%s:%u turn=%s:%u (has_turn=%d, user_len=%u, relay_only=%d)\n",
+                  ice_cfg.stun_host, (unsigned)ice_cfg.stun_port,
+                  ice_cfg.has_turn ? ice_cfg.turn_host : "-", (unsigned)ice_cfg.turn_port,
+                  (int)ice_cfg.has_turn, (unsigned)strlen(ice_cfg.turn_user), (int)ice_cfg.relay_only);
+    SystemWebRtc.OnRequest(req_id, fps, ttl, &ice_cfg);
   } else if (msg.message_type == camera_protocol_WebRtcMsgType_WEBRTC_MSG_TYPE_ANSWER) {
     SystemWebRtc.OnAnswer(sdp_cand);
   } else if (msg.message_type == camera_protocol_WebRtcMsgType_WEBRTC_MSG_TYPE_CANDIDATE) {
