@@ -12,6 +12,7 @@
 
 #include "WebServer.h"
 #include "../certificate/Certificate.h"
+#include "../webrtc/webrtc_session.h"
 
 AsyncWebServer server(WEB_SERVER_PORT);
 
@@ -278,6 +279,13 @@ void Server_InitWebServer_WebPages() {
     } else {
       request->send(404, "text/plain", "Micro SD card not found with FAT32 partition!");
     }
+  });
+
+  /* route to inspect last WebRTC/TURN session handshake log in RAM */
+  server.on("/webrtc_log", HTTP_GET, [](AsyncWebServerRequest* request) {
+    if (Server_CheckBasicAuth(request) == false)
+      return;
+    request->send(200, "text/plain", SystemWebRtc.GetDiagLog());
   });
 
   /* route to get temperature */

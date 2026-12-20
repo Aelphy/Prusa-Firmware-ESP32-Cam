@@ -33,7 +33,9 @@ struct WebRtcCandidateAddr {
   uint32_t prio;
   bool is_host;
   bool is_relay;
-  bool turn_perm_sent;
+  uint8_t turn_bind_tries;
+  uint32_t turn_bind_ms;
+  bool turn_bind_failed;
   bool turn_chan_bound;
   uint16_t turn_chan;
   bool valid;
@@ -50,6 +52,7 @@ public:
   void OnRemoteCandidate(const char *cand_str);
   void Stop();
   bool IsActive() const { return Active; }
+  String GetDiagLog();
 
   // Called by FreeRTOS task
   void TaskLoop();
@@ -114,7 +117,11 @@ private:
   uint32_t LastStunCheckMs;
   uint8_t *FrameBuf;
   size_t FrameBufCap;
+  char *DiagLog;
+  size_t DiagLogLen;
 
+  void LogDiag(const char *fmt, ...);
+  bool HasSameSubnetHostCandidate() const;
   int FindRemoteCandidate(const struct sockaddr_in *from) const;
   int EnsureRemoteCandidateUnlocked(const struct sockaddr_in *from, bool is_host, bool is_relay, uint32_t prio);
 

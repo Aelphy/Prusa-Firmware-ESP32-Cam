@@ -705,12 +705,22 @@ static bool SocketIoComm_DecodeIceEndpointCb(pb_istream_t *stream, const pb_fiel
   }
   bool is_udp = (ep.transport_protocol == camera_protocol_TransportProtocol_TRANSPORT_PROTOCOL_UDP ||
                  ep.transport_protocol == camera_protocol_TransportProtocol_TRANSPORT_PROTOCOL_UNDEFINED);
-  if (is_udp && ep.scheme_type == camera_protocol_SchemeType_SCHEME_TYPE_STUN && !tmp->has_stun) {
-    CleanIceHostPort(addr, ep.port, tmp->stun_host, sizeof(tmp->stun_host), &tmp->stun_port);
-    if (tmp->stun_host[0]) tmp->has_stun = true;
-  } else if (is_udp && ep.scheme_type == camera_protocol_SchemeType_SCHEME_TYPE_TURN && !tmp->has_turn) {
-    CleanIceHostPort(addr, ep.port, tmp->turn_host, sizeof(tmp->turn_host), &tmp->turn_port);
-    if (tmp->turn_host[0]) tmp->has_turn = true;
+  char hbuf[64] = {0};
+  uint16_t pnum = 0;
+  CleanIceHostPort(addr, ep.port, hbuf, sizeof(hbuf), &pnum);
+  // Note: Prusa Connect lists stun.l.google.com:5349 with proto=UDP, which is STUNS (TLS) and times out over UDP.
+  if (is_udp && ep.scheme_type == camera_protocol_SchemeType_SCHEME_TYPE_STUN && !tmp->has_stun &&
+      (pnum == 3478 || pnum == 19302) && hbuf[0]) {
+    strncpy(tmp->stun_host, hbuf, sizeof(tmp->stun_host) - 1);
+    tmp->stun_host[sizeof(tmp->stun_host) - 1] = '\0';
+    tmp->stun_port = pnum;
+    tmp->has_stun = true;
+  } else if (is_udp && ep.scheme_type == camera_protocol_SchemeType_SCHEME_TYPE_TURN && !tmp->has_turn &&
+             pnum != 5349 && hbuf[0]) {
+    strncpy(tmp->turn_host, hbuf, sizeof(tmp->turn_host) - 1);
+    tmp->turn_host[sizeof(tmp->turn_host) - 1] = '\0';
+    tmp->turn_port = pnum;
+    tmp->has_turn = true;
   }
   return true;
 }
@@ -839,8 +849,9 @@ void SocketIoComm::HandleWebRtc(const SioPacket *i_packet, const uint8_t *i_data
     uint32_t fps = msg.has_video_settings ? msg.video_settings.video_fps : 12;
     uint32_t ttl = msg.has_video_settings ? msg.video_settings.ttl : 300;
     if (!ice_cfg.has_stun) {
-      strncpy(ice_cfg.stun_host, ice_cfg.has_turn ? ice_cfg.turn_host : "stun1.l.google.com", sizeof(ice_cfg.stun_host) - 1);
-      ice_cfg.stun_port = ice_cfg.has_turn ? ice_cfg.turn_port : 3478;
+      // Always use a real STUN server as fallback (coturn.prusa3d.com runs with --no-stun)
+      strncpy(ice_cfg.stun_host, "stun1.l.google.com", sizeof(ice_cfg.stun_host) - 1);
+      ice_cfg.stun_port = 3478;
       ice_cfg.has_stun = true;
     }
     ice_cfg.relay_only = (msg.has_ice_configuration &&
