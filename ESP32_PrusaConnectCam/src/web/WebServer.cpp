@@ -14,6 +14,119 @@
 #include "../certificate/Certificate.h"
 #include "../webrtc/webrtc_session.h"
 
+struct WebRtcBenchJob {
+  uint32_t          xclk;
+  bool              auto_jq;
+  uint8_t           jq;
+  int               fs_mode;
+  int               r3036;
+  uint8_t          *out_buf;
+  size_t            out_cap;
+  size_t            out_len;
+  bool              ok;
+  char              hdr[256];
+  SemaphoreHandle_t done_sem;
+};
+
+static void WebRtcBenchCore1Task(void *arg) {
+  WebRtcBenchJob *job = (WebRtcBenchJob *)arg;
+  framesize_t fs = (job->fs_mode == 2) ? FRAMESIZE_FHD : FRAMESIZE_HD;
+  uint16_t w = (job->fs_mode == 2) ? 1920 : 1280;
+  uint16_t h = (job->fs_mode == 2) ? 1080 : 720;
+
+  H264JpegDctEncoder *enc = new H264JpegDctEncoder();
+  // Start camera GDMA FIRST before encoder internal-SRAM row buffers!
+  if (!enc || !job->out_buf || !SystemCamera.StartWebRtcJpeg(fs, job->jq, job->xclk) || !enc->Init(w, h)) {
+    SystemCamera.StopWebRtcYuv();
+    if (enc) { enc->Free(); delete enc; }
+    job->ok = false;
+    xSemaphoreGive(job->done_sem);
+    vTaskDelete(NULL);
+    return;
+  }
+
+  sensor_t *s = esp_camera_sensor_get();
+  int p3034 = -1, p3035 = -1, p3036 = -1, p3037 = -1;
+  if (s && s->get_reg) {
+    if (job->r3036 > 0 && s->set_reg) s->set_reg(s, 0x3036, 0xFF, job->r3036);
+    p3034 = s->get_reg(s, 0x3034, 0xFF);
+    p3035 = s->get_reg(s, 0x3035, 0xFF);
+    p3036 = s->get_reg(s, 0x3036, 0xFF);
+    p3037 = s->get_reg(s, 0x3037, 0xFF);
+  }
+  for (int i = 0; i < 8; i++) {
+    camera_fb_t *wf = SystemCamera.GrabWebRtcYuvFrame();
+    if (wf) SystemCamera.ReturnWebRtcYuvFrame(wf);
+    vTaskDelay(pdMS_TO_TICKS(45));
+  }
+  uint8_t gx16 = SystemCamera.UpdateWebRtcAdaptiveJpegQuality(job->fs_mode == 2, job->auto_jq ? &job->jq : NULL);
+  enc->SetSensorGainX16(gx16);
+
+  // 1. Measure raw sensor readout FPS over 16 frames
+  uint32_t ts0 = micros();
+  int raw_cnt = 0;
+  size_t raw_jpg_sum = 0;
+  while (raw_cnt < 16 && (micros() - ts0) < 2500000UL) {
+    camera_fb_t *fb = SystemCamera.GrabWebRtcYuvFrame();
+    if (fb) {
+      raw_jpg_sum += fb->len;
+      raw_cnt++;
+      SystemCamera.ReturnWebRtcYuvFrame(fb);
+    }
+  }
+  uint32_t raw_us = micros() - ts0;
+
+  // 2. Capture & transcode 16 frames (1 IDR + 15 P) truly across Core 1 + Core 0
+  size_t out_len = 0;
+  uint32_t idr_enc_us = 0, p_enc_us_sum = 0;
+  int p_cnt = 0, ok_frames = 0;
+  uint8_t last_qp = 0;
+  uint32_t skip_mbs_sum = 0, total_mbs_sum = 0;
+  uint32_t te0 = micros();
+  for (int f = 0; f < 16 && (micros() - te0) < 3500000UL; f++) {
+    camera_fb_t *fb = SystemCamera.GrabWebRtcYuvFrame();
+    if (!fb) continue;
+    H264PieStats st = {};
+    if (out_len + 180000 < job->out_cap) {
+      size_t n = enc->EncodeJpegFrame(fb->buf, fb->len, job->out_buf + out_len, job->out_cap - out_len, (f == 0), &st);
+      if (n > 0) {
+        out_len += n;
+        ok_frames++;
+        last_qp = st.qp_used;
+        if (f == 0) {
+          idr_enc_us = st.encode_us;
+        } else {
+          p_enc_us_sum += st.encode_us;
+          p_cnt++;
+          skip_mbs_sum += st.skipped_mbs;
+          total_mbs_sum += st.total_mbs;
+        }
+      }
+    }
+    SystemCamera.ReturnWebRtcYuvFrame(fb);
+  }
+  uint32_t live_us = micros() - te0;
+  bool all_sram = enc->IsAllInternalSram();
+  SystemCamera.StopWebRtcYuv();
+  enc->Free();
+  delete enc;
+
+  job->out_len = out_len;
+  job->ok = true;
+  snprintf(job->hdr, sizeof(job->hdr),
+           "xclk=%lu pll=%02X/%02X/%02X/%02X jq=%u gx16=%u qp=%u skip=%.1f%% jpg_avg=%uB raw_fps=%.2f live_fps=%.2f idr_ms=%.1f p_ms=%.1f frames=%d sram=%d",
+           (unsigned long)job->xclk, p3034, p3035, p3036, p3037, (unsigned)job->jq, (unsigned)gx16,
+           (unsigned)last_qp, total_mbs_sum ? (100.0f * skip_mbs_sum / total_mbs_sum) : 0.0f,
+           (unsigned)(raw_cnt ? (raw_jpg_sum / raw_cnt) : 0),
+           (raw_us > 0) ? (raw_cnt * 1000000.0f / raw_us) : 0.0f,
+           (live_us > 0) ? (ok_frames * 1000000.0f / live_us) : 0.0f,
+           idr_enc_us / 1000.0f,
+           p_cnt ? (p_enc_us_sum / (1000.0f * p_cnt)) : 0.0f,
+           ok_frames, (int)all_sram);
+  xSemaphoreGive(job->done_sem);
+  vTaskDelete(NULL);
+}
+
 AsyncWebServer server(WEB_SERVER_PORT);
 
 /**
@@ -286,6 +399,55 @@ void Server_InitWebServer_WebPages() {
     if (Server_CheckBasicAuth(request) == false)
       return;
     request->send(200, "text/plain", SystemWebRtc.GetDiagLog());
+  });
+
+  /* route to benchmark live OV3660 XCLK / PLL + Dual-Core JPEG-DCT->H.264 quality & FPS on Core 1 + Core 0 when idle */
+  server.on("/webrtc_bench", HTTP_GET, [](AsyncWebServerRequest* request) {
+    if (Server_CheckBasicAuth(request) == false)
+      return;
+    if (SystemWebRtc.IsActive()) {
+      request->send(409, "text/plain", "WebRTC session currently active");
+      return;
+    }
+    WebRtcBenchJob job = {};
+    job.xclk    = request->hasParam("xclk")  ? (uint32_t)request->getParam("xclk")->value().toInt() : 20000000UL;
+    job.auto_jq = !request->hasParam("jq");
+    job.fs_mode = request->hasParam("fs")    ? request->getParam("fs")->value().toInt()             : 1; // 1=HD, 2=FHD
+    job.jq      = job.auto_jq ? ((job.fs_mode == 2) ? 36 : 26)
+                              : (uint8_t)request->getParam("jq")->value().toInt();
+    job.r3036   = request->hasParam("r3036") ? request->getParam("r3036")->value().toInt()          : -1;
+    job.out_cap = 524288;
+    job.out_buf = (uint8_t *)heap_caps_malloc(job.out_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    job.done_sem = xSemaphoreCreateBinary();
+
+    if (!job.out_buf || !job.done_sem ||
+        xTaskCreatePinnedToCore(WebRtcBenchCore1Task, "WebRtcBench", 10240, &job, 4, NULL, 1) != pdPASS) {
+      if (job.done_sem) vSemaphoreDelete(job.done_sem);
+      if (job.out_buf) heap_caps_free(job.out_buf);
+      request->send(500, "text/plain", "Bench task spawn failed");
+      return;
+    }
+
+    xSemaphoreTake(job.done_sem, portMAX_DELAY);
+    vSemaphoreDelete(job.done_sem);
+    if (!job.ok) {
+      heap_caps_free(job.out_buf);
+      request->send(500, "text/plain", "Init failed");
+      return;
+    }
+
+    std::shared_ptr<uint8_t> out_holder(job.out_buf, heap_caps_free);
+    size_t out_len = job.out_len;
+    AsyncWebServerResponse *resp = request->beginChunkedResponse("application/octet-stream",
+      [out_holder, out_len](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+        if (index >= out_len) return 0;
+        size_t n = out_len - index;
+        if (n > maxLen) n = maxLen;
+        memcpy(buffer, out_holder.get() + index, n);
+        return n;
+      });
+    resp->addHeader("X-Bench", job.hdr);
+    request->send(resp);
   });
 
   /* route to get temperature */

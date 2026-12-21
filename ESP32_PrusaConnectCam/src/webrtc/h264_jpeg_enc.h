@@ -10,15 +10,16 @@
 
 #include "h264_enc_pie.h"
 
-// Persistent 48-byte reconstructed border pixels/sums per 16x16 macroblock for zero-drift
-// 3-mode I_16x16 (Vertical, Horizontal, DC) and Chroma_8x8_DC prediction without a multi-MB pixel reference frame.
+// Persistent 64-byte reconstructed border pixels per 16x16 macroblock for zero-drift
+// 3-mode I_16x16 (Vertical, Horizontal, DC) and 3-mode Chroma_8x8 (DC, Horizontal, Vertical)
+// prediction without a multi-MB pixel reference frame.
 struct H264MbBorderState {
   uint8_t  bot_y[16];
   uint8_t  right_y[16];
-  uint16_t bot_cb_s0, bot_cb_s1;
-  uint16_t right_cb_s2, right_cb_s3;
-  uint16_t bot_cr_s0, bot_cr_s1;
-  uint16_t right_cr_s2, right_cr_s3;
+  uint8_t  bot_cb[8];
+  uint8_t  right_cb[8];
+  uint8_t  bot_cr[8];
+  uint8_t  right_cr[8];
 };
 
 // 96-byte (16-byte aligned) Parseval DCT-domain temporal signature per 16x16 macroblock:
@@ -29,42 +30,50 @@ struct alignas(16) H264MbDctSig {
   int16_t c_sig[4][4];
 };
 
-// Compact 52-byte per-MCU top-row metadata so all 5 top-row arrays fit in <=15 KB internal L1 SRAM blocks
+// Compact 56-byte per-MCU top-row metadata so all 5 top-row arrays fit in <=15 KB internal L1 SRAM blocks
 struct TopHalfMeta {
-  int16_t y0_sig[8];
-  int16_t y1_sig[8];
-  int16_t cb_sig[4];
-  int16_t cr_sig[4];
-  uint8_t y0_rmask;
-  uint8_t y1_rmask;
-  uint8_t cb_rmask;
-  uint8_t cr_rmask;
+  int16_t  y0_sig[8];
+  int16_t  y1_sig[8];
+  int16_t  cb_sig[4];
+  int16_t  cr_sig[4];
+  uint16_t y0_rmask;  // (cmask << 8) | rmask
+  uint16_t y1_rmask;
+  uint16_t cb_rmask;
+  uint16_t cr_rmask;
 };
 
 // Decoded dequantized DCT blocks for one 16x8 bottom MCU (YUV422) in internal SRAM
 struct alignas(16) JpegHalfMbDct {
-  int16_t y0[64];
-  int16_t y1[64];
-  int16_t cb[64];
-  int16_t cr[64];
-  int16_t y0_sig[8];
-  int16_t y1_sig[8];
-  int16_t cb_sig[4];
-  int16_t cr_sig[4];
-  uint8_t y0_rmask;
-  uint8_t y1_rmask;
-  uint8_t cb_rmask;
-  uint8_t cr_rmask;
+  int16_t  y0[64];
+  int16_t  y1[64];
+  int16_t  cb[64];
+  int16_t  cr[64];
+  int16_t  y0_sig[8];
+  int16_t  y1_sig[8];
+  int16_t  cb_sig[4];
+  int16_t  cr_sig[4];
+  uint16_t y0_rmask;
+  uint16_t y1_rmask;
+  uint16_t cb_rmask;
+  uint16_t cr_rmask;
 };
 
 // Full 16x16 macroblock dequantized DCT payload for Slice 0 Core-0 queue
 struct JpegFullMbDct {
-  int16_t y[4][64];   // Y00, Y01, Y10, Y11
-  int16_t cb[2][64];  // Cb_top, Cb_bot (or Cb full in 4:2:0)
-  int16_t cr[2][64];  // Cr_top, Cr_bot (or Cr full in 4:2:0)
-  uint8_t y_rmask[4];
-  uint8_t cb_rmask[2];
-  uint8_t cr_rmask[2];
+  int16_t  y[4][64];   // Y00, Y01, Y10, Y11
+  int16_t  cb[2][64];  // Cb_top, Cb_bot (or Cb full in 4:2:0)
+  int16_t  cr[2][64];  // Cr_top, Cr_bot (or Cr full in 4:2:0)
+  uint16_t y_rmask[4];
+  uint16_t cb_rmask[2];
+  uint16_t cr_rmask[2];
+};
+
+struct H264MbEncodeScratch {
+  int32_t w16[4][4][16];
+  int32_t cw4_all[2][4][16];
+  int16_t y_ac_q[16][15];
+  int16_t cb_ac_q[4][15];
+  int16_t cr_ac_q[4][15];
 };
 
 struct H264JpegSliceCtx {
@@ -74,6 +83,7 @@ struct H264JpegSliceCtx {
   uint8_t  LeftNzY[4];
   uint8_t  LeftNzCb[2];
   uint8_t  LeftNzCr[2];
+  H264MbEncodeScratch *MbScratch;
 
   uint8_t *RbspBuf;
   size_t   RbspCap;
@@ -99,6 +109,7 @@ public:
 
   void WorkerLoop();
   bool IsAllInternalSram() const { return AllSram; }
+  void SetSensorGainX16(uint8_t gain_x16) { SensorGainX16 = gain_x16 ? gain_x16 : 16; }
 
 private:
   uint16_t Width;
@@ -112,6 +123,7 @@ private:
   uint32_t FrameNum;
   uint32_t IdrPicId;
   uint8_t  Qp;
+  uint8_t  SensorGainX16;
   bool     Initialized;
   bool     AllSram;
 

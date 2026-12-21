@@ -82,7 +82,8 @@ size_t H264WriteAnnexB(uint8_t *dst, size_t dst_cap, uint8_t nal_hdr,
                        const uint8_t *rbsp, size_t rbsp_len);
 size_t H264WriteSpsPpsExt(uint8_t *out_buf, size_t out_cap,
                           uint16_t mb_w, uint16_t mb_h,
-                          uint8_t level_idc, uint16_t crop_bottom_px);
+                          uint8_t level_idc, uint16_t crop_bottom_px,
+                          int8_t chroma_qp_offset = 0);
 void H264EncodeCavlcBlock(H264BitWriter *bw, const int16_t *coeffs, int max_num_coeff, int nC);
 
 struct H264SliceCtx {

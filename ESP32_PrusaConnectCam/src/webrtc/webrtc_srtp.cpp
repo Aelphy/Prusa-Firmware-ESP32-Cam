@@ -28,8 +28,16 @@ static bool SrtpKdf(const uint8_t master_key[16], const uint8_t master_salt[14],
   return true;
 }
 
+void WebRtcSrtpFree(WebRtcSrtp *srtp) {
+  if (!srtp) return;
+  WebRtcDestroyKey(&srtp->enc_kid);
+  WebRtcDestroyKey(&srtp->auth_kid);
+  srtp->ready = false;
+}
+
 bool WebRtcSrtpInit(WebRtcSrtp *srtp, const uint8_t master_key[16], const uint8_t master_salt[14],
                     uint32_t ssrc, uint8_t payload_type) {
+  WebRtcSrtpFree(srtp);
   memset(srtp, 0, sizeof(*srtp));
   srtp->ssrc = ssrc;
   srtp->payload_type = payload_type;
@@ -39,6 +47,11 @@ bool WebRtcSrtpInit(WebRtcSrtp *srtp, const uint8_t master_key[16], const uint8_
   if (!SrtpKdf(master_key, master_salt, 0x00, srtp->session_enc_key, 16) ||
       !SrtpKdf(master_key, master_salt, 0x01, srtp->session_auth_key, 20) ||
       !SrtpKdf(master_key, master_salt, 0x02, srtp->session_salt, 14)) {
+    return false;
+  }
+  if (!WebRtcAes128CtrImportKey(srtp->session_enc_key, &srtp->enc_kid) ||
+      !WebRtcHmacSha1ImportKey(srtp->session_auth_key, 20, &srtp->auth_kid)) {
+    WebRtcSrtpFree(srtp);
     return false;
   }
   srtp->ready = true;
@@ -67,24 +80,27 @@ bool WebRtcSrtpProtectRtp(WebRtcSrtp *srtp, uint8_t *buf, size_t rtp_len, size_t
   iv[12] ^= (uint8_t)(pkt_idx >> 8);
   iv[13] ^= (uint8_t)(pkt_idx & 0xFF);
 
-  // Encrypt RTP payload (after 12-byte header)
+  // Encrypt RTP payload in-place using persistent PSA AES-128-CTR key handle
   size_t payload_len = rtp_len - 12;
   if (payload_len > 0) {
-    if (!WebRtcAes128Ctr(srtp->session_enc_key, iv, buf + 12, payload_len, buf + 12)) {
-      return false;
-    }
+    bool enc_ok = (srtp->enc_kid != 0)
+      ? WebRtcAes128CtrWithKey(srtp->enc_kid, iv, buf + 12, payload_len, buf + 12)
+      : WebRtcAes128Ctr(srtp->session_enc_key, iv, buf + 12, payload_len, buf + 12);
+    if (!enc_ok) return false;
   }
 
-  // Append ROC temporarily to compute HMAC-SHA1 over (RTP_packet || ROC)
+  // Append ROC temporarily to compute HMAC-SHA1 over (RTP_packet || ROC) using persistent PSA HMAC key
   buf[rtp_len + 0] = (uint8_t)(srtp->roc >> 24);
   buf[rtp_len + 1] = (uint8_t)(srtp->roc >> 16);
   buf[rtp_len + 2] = (uint8_t)(srtp->roc >> 8);
   buf[rtp_len + 3] = (uint8_t)(srtp->roc & 0xFF);
 
   uint8_t tag20[20];
-  if (!WebRtcHmacSha1(srtp->session_auth_key, 20, buf, rtp_len + 4, tag20)) {
-    return false;
-  }
+  bool mac_ok = (srtp->auth_kid != 0)
+    ? WebRtcHmacSha1WithKey(srtp->auth_kid, buf, rtp_len + 4, tag20)
+    : WebRtcHmacSha1(srtp->session_auth_key, 20, buf, rtp_len + 4, tag20);
+  if (!mac_ok) return false;
+
   memcpy(buf + rtp_len, tag20, 10);  // 80-bit auth tag
   *out_len = rtp_len + 10;
 
@@ -94,11 +110,7 @@ bool WebRtcSrtpProtectRtp(WebRtcSrtp *srtp, uint8_t *buf, size_t rtp_len, size_t
   return true;
 }
 
-static bool SendOneRtpPacket(WebRtcSrtp *srtp, const uint8_t *payload, size_t payload_len,
-                             uint32_t ts, bool marker, WebRtcUdpSendFn send_fn, void *ctx) {
-  uint8_t pkt[12 + RTP_MAX_PAYLOAD + 16];
-  if (payload_len > RTP_MAX_PAYLOAD) return false;
-
+static inline void WriteRtpHeader(WebRtcSrtp *srtp, uint8_t *pkt, uint32_t ts, bool marker) {
   uint16_t seq = srtp->seq++;
   pkt[0] = 0x80;  // V=2
   pkt[1] = (marker ? 0x80 : 0x00) | (srtp->payload_type & 0x7F);
@@ -112,40 +124,39 @@ static bool SendOneRtpPacket(WebRtcSrtp *srtp, const uint8_t *payload, size_t pa
   pkt[9] = (uint8_t)(srtp->ssrc >> 16);
   pkt[10] = (uint8_t)(srtp->ssrc >> 8);
   pkt[11] = (uint8_t)(srtp->ssrc & 0xFF);
-  memcpy(pkt + 12, payload, payload_len);
-
-  size_t srtp_len = 0;
-  if (!WebRtcSrtpProtectRtp(srtp, pkt, 12 + payload_len, &srtp_len)) {
-    return false;
-  }
-  return send_fn(pkt, srtp_len, ctx);
 }
 
 static bool SendNalu(WebRtcSrtp *srtp, const uint8_t *nalu, size_t nalu_len,
                      uint32_t ts, bool is_last_nalu, WebRtcUdpSendFn send_fn, void *ctx) {
   if (nalu_len == 0) return true;
+  uint8_t pkt[12 + RTP_MAX_PAYLOAD + 16];
+
   if (nalu_len <= RTP_MAX_PAYLOAD) {
-    return SendOneRtpPacket(srtp, nalu, nalu_len, ts, is_last_nalu, send_fn, ctx);
+    WriteRtpHeader(srtp, pkt, ts, is_last_nalu);
+    memcpy(pkt + 12, nalu, nalu_len);
+    size_t srtp_len = 0;
+    if (!WebRtcSrtpProtectRtp(srtp, pkt, 12 + nalu_len, &srtp_len)) return false;
+    return send_fn(pkt, srtp_len, ctx);
   }
 
-  // RFC 6184 FU-A fragmentation
+  // Zero-extra-copy RFC 6184 FU-A fragmentation directly into pkt buffer
   uint8_t nal_hdr = nalu[0];
   uint8_t fu_ind = (nal_hdr & 0xE0) | 28;  // NRI | FU-A (28)
   uint8_t nal_type = nal_hdr & 0x1F;
   const uint8_t *src = nalu + 1;
   size_t rem = nalu_len - 1;
   bool first = true;
-  uint8_t fu_buf[RTP_MAX_PAYLOAD];
 
   while (rem > 0) {
     size_t chunk = (rem > (RTP_MAX_PAYLOAD - 2)) ? (RTP_MAX_PAYLOAD - 2) : rem;
     bool last = (chunk == rem);
-    fu_buf[0] = fu_ind;
-    fu_buf[1] = nal_type | (first ? 0x80 : 0x00) | (last ? 0x40 : 0x00);
-    memcpy(fu_buf + 2, src, chunk);
-    if (!SendOneRtpPacket(srtp, fu_buf, chunk + 2, ts, is_last_nalu && last, send_fn, ctx)) {
-      return false;
-    }
+    WriteRtpHeader(srtp, pkt, ts, is_last_nalu && last);
+    pkt[12] = fu_ind;
+    pkt[13] = nal_type | (first ? 0x80 : 0x00) | (last ? 0x40 : 0x00);
+    memcpy(pkt + 14, src, chunk);
+    size_t srtp_len = 0;
+    if (!WebRtcSrtpProtectRtp(srtp, pkt, 14 + chunk, &srtp_len)) return false;
+    if (!send_fn(pkt, srtp_len, ctx)) return false;
     src += chunk;
     rem -= chunk;
     first = false;

@@ -112,7 +112,8 @@ public:
   bool GetStreamStatus();
   bool GetCameraCaptureSuccess();
   bool StartWebRtcYuv(uint16_t width, uint16_t height);
-  bool StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality);
+  bool StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality, uint32_t xclk_hz = 20000000);
+  uint8_t UpdateWebRtcAdaptiveJpegQuality(bool is_fhd, uint8_t *io_cur_jq);
   void StopWebRtcYuv();
   camera_fb_t *GrabWebRtcYuvFrame();
   void ReturnWebRtcYuvFrame(camera_fb_t *fb);

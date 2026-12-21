@@ -1708,7 +1708,7 @@ bool Camera::StartWebRtcYuv(uint16_t width, uint16_t height) {
   return true;
 }
 
-bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality) {
+bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality, uint32_t xclk_hz) {
   xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
   CameraCaptureSuccess = false;
   ReturnFrameBufferToDriver();
@@ -1717,7 +1717,7 @@ bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality) {
   delay(50);
 
   camera_config_t jpg_cfg = CameraConfig;
-  jpg_cfg.xclk_freq_hz = 20000000;
+  jpg_cfg.xclk_freq_hz = (int)((xclk_hz >= 10000000UL && xclk_hz <= 27000000UL) ? xclk_hz : 20000000UL);
   jpg_cfg.pixel_format = PIXFORMAT_JPEG;
   jpg_cfg.frame_size = fs;
   jpg_cfg.jpeg_quality = jpeg_quality;
@@ -1748,7 +1748,7 @@ bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality) {
   sensor_t *s = esp_camera_sensor_get();
   if (s && s->id.PID == OV3660_PID) {
     // For 16:9 HD/FHD (1092 active rows, default VTS=1322 with 230 blanking lines), trim VTS to 1124 (0x0464)
-    // for +18% faster readout (~19.5 fps max in lit scenes) while leaving 0x3A02/0x3A14 unclamped for dark scenes:
+    // for +18% faster readout (~21.2-21.7 fps max in lit scenes) while keeping stock rock-solid JPEG PLL:
     if ((fs == FRAMESIZE_HD || fs == FRAMESIZE_FHD) && s->set_reg) {
       s->set_reg(s, 0x380E, 0xFF, 0x04);
       s->set_reg(s, 0x380F, 0xFF, 0x64);
@@ -1757,6 +1757,38 @@ bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality) {
   WebRtcYuvMode = true;
   xSemaphoreGive(frameBufferSemaphore);
   return true;
+}
+
+uint8_t Camera::UpdateWebRtcAdaptiveJpegQuality(bool is_fhd, uint8_t *io_cur_jq) {
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s || s->id.PID != OV3660_PID || !s->get_reg) {
+    return 16;
+  }
+  int raw = s->get_reg(s, 0x350B, 0xFF);
+  if (raw < 0) return 16;
+
+  // OV3660 0x350B: bits [7:4] thermometer 2x steps, bits [3:0] fine (1 + fine/16) -> 16 = 1.0x gain
+  uint32_t mult = 1U;
+  if (raw & 0x10) mult <<= 1;
+  if (raw & 0x20) mult <<= 1;
+  if (raw & 0x40) mult <<= 1;
+  if (raw & 0x80) mult <<= 1;
+  uint32_t gain_x16 = mult * (16U + (uint32_t)(raw & 0x0F));
+
+  uint8_t target_jq;
+  if (gain_x16 <= 36U) {
+    target_jq = is_fhd ? 30 : 20;  // Bright light (<= 2.25x gain): fine qs for sharp print lines
+  } else if (gain_x16 <= 96U) {
+    target_jq = is_fhd ? 38 : 27;  // Moderate indoor light (<= 6.0x gain)
+  } else {
+    target_jq = is_fhd ? 46 : 34;  // High-ISO low light (> 6.0x gain): suppress CMOS thermal snow upstream
+  }
+
+  if (io_cur_jq && *io_cur_jq != target_jq && s->set_quality) {
+    s->set_quality(s, target_jq);
+    *io_cur_jq = target_jq;
+  }
+  return (uint8_t)(gain_x16 > 255U ? 255U : gain_x16);
 }
 
 void Camera::StopWebRtcYuv() {

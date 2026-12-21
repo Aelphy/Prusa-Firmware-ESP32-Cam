@@ -111,6 +111,7 @@ private:
   uint16_t StreamW;
   uint16_t StreamH;
   uint8_t ActiveCfgFrameSize;
+  uint8_t ActiveJpegQuality;
 
   uint32_t FrameIdx;
   uint32_t LastFrameMs;

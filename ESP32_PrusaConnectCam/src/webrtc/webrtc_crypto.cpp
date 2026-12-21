@@ -50,6 +50,29 @@ bool WebRtcHmacSha1(const uint8_t *key, size_t key_len, const uint8_t *data, siz
   return WebRtcHmacGeneric(PSA_ALG_SHA_1, key, key_len, data, data_len, out20, 20);
 }
 
+bool WebRtcHmacSha1ImportKey(const uint8_t *key, size_t key_len, psa_key_id_t *out_kid) {
+  if (!out_kid) return false;
+  *out_kid = 0;
+  psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
+  psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
+  psa_set_key_algorithm(&attr, PSA_ALG_HMAC(PSA_ALG_SHA_1));
+  return psa_import_key(&attr, key, key_len, out_kid) == PSA_SUCCESS;
+}
+
+bool WebRtcHmacSha1WithKey(psa_key_id_t kid, const uint8_t *data, size_t data_len, uint8_t out20[20]) {
+  if (kid == 0) return false;
+  size_t mac_len = 0;
+  return psa_mac_compute(kid, PSA_ALG_HMAC(PSA_ALG_SHA_1), data, data_len, out20, 20, &mac_len) == PSA_SUCCESS && mac_len == 20;
+}
+
+void WebRtcDestroyKey(psa_key_id_t *kid) {
+  if (kid && *kid != 0) {
+    psa_destroy_key(*kid);
+    *kid = 0;
+  }
+}
+
 bool WebRtcTlsPrfSha256(const uint8_t *secret, size_t secret_len,
                         const char *label,
                         const uint8_t *seed, size_t seed_len,
@@ -161,21 +184,21 @@ bool WebRtcAes128Ecb(const uint8_t key[16], const uint8_t in[16], uint8_t out[16
   return ok;
 }
 
-bool WebRtcAes128Ctr(const uint8_t key[16], const uint8_t iv[16],
-                     const uint8_t *in, size_t len, uint8_t *out) {
-  if (len == 0) {
-    return true;
-  }
+bool WebRtcAes128CtrImportKey(const uint8_t key[16], psa_key_id_t *out_kid) {
+  if (!out_kid) return false;
+  *out_kid = 0;
   psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
   psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
   psa_set_key_bits(&attr, 128);
   psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT);
   psa_set_key_algorithm(&attr, PSA_ALG_CTR);
+  return psa_import_key(&attr, key, 16, out_kid) == PSA_SUCCESS;
+}
 
-  psa_key_id_t kid = 0;
-  if (psa_import_key(&attr, key, 16, &kid) != PSA_SUCCESS) {
-    return false;
-  }
+bool WebRtcAes128CtrWithKey(psa_key_id_t kid, const uint8_t iv[16],
+                            const uint8_t *in, size_t len, uint8_t *out) {
+  if (len == 0) return true;
+  if (kid == 0) return false;
   psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
   size_t len1 = 0, len2 = 0;
   bool ok = (psa_cipher_encrypt_setup(&op, kid, PSA_ALG_CTR) == PSA_SUCCESS) &&
@@ -184,7 +207,16 @@ bool WebRtcAes128Ctr(const uint8_t key[16], const uint8_t iv[16],
             (psa_cipher_finish(&op, out + len1, len - len1, &len2) == PSA_SUCCESS) &&
             (len1 + len2 == len);
   psa_cipher_abort(&op);
-  psa_destroy_key(kid);
+  return ok;
+}
+
+bool WebRtcAes128Ctr(const uint8_t key[16], const uint8_t iv[16],
+                     const uint8_t *in, size_t len, uint8_t *out) {
+  if (len == 0) return true;
+  psa_key_id_t kid = 0;
+  if (!WebRtcAes128CtrImportKey(key, &kid)) return false;
+  bool ok = WebRtcAes128CtrWithKey(kid, iv, in, len, out);
+  WebRtcDestroyKey(&kid);
   return ok;
 }
 

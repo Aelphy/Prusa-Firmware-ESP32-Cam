@@ -111,7 +111,7 @@ static bool SendDatagramWithPacing(int sock, const uint8_t *data, size_t len, co
   for (int attempt = 0; attempt < 32; attempt++) {
     int ret = sendto(sock, data, len, 0, (const struct sockaddr *)dst, sizeof(*dst));
     if (ret == (int)len) {
-      esp_rom_delay_us(80);   // Gentle Wi-Fi MAC TX pacing for multi-packet FU-A bursts
+      esp_rom_delay_us(25);   // Light Wi-Fi MAC TX pacing; ENOMEM backoff below handles TX ring saturation
       return true;
     }
     if (errno == ENOMEM || errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -185,6 +185,7 @@ WebRtcSession::WebRtcSession() {
   StreamW = 640;
   StreamH = 480;
   ActiveCfgFrameSize = 2;
+  ActiveJpegQuality = 26;
   memset(&Dtls, 0, sizeof(Dtls));
   memset(&Srtp, 0, sizeof(Srtp));
   FrameIdx = 0;
@@ -1378,12 +1379,15 @@ void WebRtcSession::TaskLoop() {
         StreamH = UseJpegDct ? cfg_h : 480;
 
         bool ok = false;
+        uint8_t active_jq = 27;
         if (!UseJpegDct) {
-          ok = Encoder.Init(640, 480) && SystemCamera.StartWebRtcYuv(640, 480);
+          ok = SystemCamera.StartWebRtcYuv(640, 480) && Encoder.Init(640, 480);
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
-          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 50 : 35;
-          ok = JpegEncoder.Init(StreamW, StreamH) && SystemCamera.StartWebRtcJpeg(tfs, jq);
+          bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
+          active_jq = is_fhd ? 36 : 26;
+          // Initialize camera GDMA descriptors FIRST so contiguous internal DMA RAM is never fragmented by encoder scratch rows!
+          ok = SystemCamera.StartWebRtcJpeg(tfs, active_jq) && JpegEncoder.Init(StreamW, StreamH);
         }
 
         if (ok) {
@@ -1393,6 +1397,11 @@ void WebRtcSession::TaskLoop() {
             if (warm) SystemCamera.ReturnWebRtcYuvFrame(warm);
             vTaskDelay(pdMS_TO_TICKS(55));
           }
+          if (UseJpegDct) {
+            bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
+            JpegEncoder.SetSensorGainX16(SystemCamera.UpdateWebRtcAdaptiveJpegQuality(is_fhd, &active_jq));
+          }
+          ActiveJpegQuality = active_jq;
           YuvStarted = true;
           SrtpStarted = true;
           ForceIdr = true;
@@ -1424,11 +1433,12 @@ void WebRtcSession::TaskLoop() {
         StreamH = target_h;
         bool ok = false;
         if (!UseJpegDct) {
-          ok = Encoder.Init(640, 480) && SystemCamera.StartWebRtcYuv(640, 480);
+          ok = SystemCamera.StartWebRtcYuv(640, 480) && Encoder.Init(640, 480);
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
-          uint8_t jq = ((uint32_t)StreamW * StreamH > 1280UL * 720UL) ? 50 : 35;
-          ok = JpegEncoder.Init(StreamW, StreamH) && SystemCamera.StartWebRtcJpeg(tfs, jq);
+          bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
+          ActiveJpegQuality = is_fhd ? 36 : 26;
+          ok = SystemCamera.StartWebRtcJpeg(tfs, ActiveJpegQuality) && JpegEncoder.Init(StreamW, StreamH);
         }
         if (!ok) {
           StopRequested = true;
@@ -1438,6 +1448,10 @@ void WebRtcSession::TaskLoop() {
           camera_fb_t *warm = SystemCamera.GrabWebRtcYuvFrame();
           if (warm) SystemCamera.ReturnWebRtcYuvFrame(warm);
           vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (UseJpegDct) {
+          bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
+          JpegEncoder.SetSensorGainX16(SystemCamera.UpdateWebRtcAdaptiveJpegQuality(is_fhd, &ActiveJpegQuality));
         }
         ForceIdr = true;
         fps_window_ms = millis();
@@ -1484,6 +1498,10 @@ void WebRtcSession::TaskLoop() {
                           (unsigned)((st.skipped_mbs * 100U) / (st.total_mbs ? st.total_mbs : 1)),
                           (unsigned)st.qp_used);
             if (fps_window_frames >= 30) {
+              if (UseJpegDct) {
+                bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
+                JpegEncoder.SetSensorGainX16(SystemCamera.UpdateWebRtcAdaptiveJpegQuality(is_fhd, &ActiveJpegQuality));
+              }
               fps_window_ms = millis();
               fps_window_frames = 0;
             }
@@ -1507,6 +1525,7 @@ void WebRtcSession::TaskLoop() {
   JpegEncoder.Free();
   if (rx_buf) free(rx_buf);
   if (FrameBuf) { free(FrameBuf); FrameBuf = NULL; }
+  WebRtcSrtpFree(&Srtp);
   WebRtcDtlsFree(&Dtls);
   if (TurnAllocated && TurnSock >= 0) {
     TurnSendRefresh(0);  // Explicitly release relay port on Prusa TURN server
