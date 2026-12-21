@@ -936,7 +936,8 @@ void H264PieEncoder::Free() {
 size_t H264WriteSpsPpsExt(uint8_t *out_buf, size_t out_cap,
                           uint16_t mb_w, uint16_t mb_h,
                           uint8_t level_idc, uint16_t crop_bottom_px,
-                          int8_t chroma_qp_offset) {
+                          int8_t chroma_qp_offset,
+                          bool constrained_intra) {
   size_t pos = 0;
   uint8_t tmp[64];
   H264BitWriter bw;
@@ -985,7 +986,7 @@ size_t H264WriteSpsPpsExt(uint8_t *out_buf, size_t out_cap,
   bw_put_se(&bw, 0);          // pic_init_qs_minus26
   bw_put_se(&bw, chroma_qp_offset); // chroma_qp_index_offset
   bw_put(&bw, 1, 1);          // deblocking_filter_control_present_flag
-  bw_put(&bw, 0, 1);          // constrained_intra_pred_flag
+  bw_put(&bw, constrained_intra ? 1 : 0, 1); // constrained_intra_pred_flag
   bw_put(&bw, 0, 1);          // redundant_pic_cnt_present_flag
   len = bw_finish_rbsp(&bw);
   n = H264WriteAnnexB(out_buf + pos, out_cap - pos, 0x68, tmp, len);

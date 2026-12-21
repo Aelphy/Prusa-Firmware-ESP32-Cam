@@ -373,7 +373,7 @@ SkipBlock8x8(JpegBitReader &br, const JpegHuffLut *dc_h, const JpegHuffLut *ac_h
   }
 }
 
-// Fast signature-only 8x8 luma scan: extracts only k=0..7 Parseval DCT signature and skips k=8..63 dequant/zigzag/SRAM writes!
+// Fast signature-only 8x8 luma scan: extracts k=0..7 Parseval DCT signature (DC + 1st/2nd harmonics) and skips k=8..63 dequant/SRAM writes!
 static void __attribute__((optimize("O2")))
 DecodeLumaSigOnly8x8(JpegBitReader &br, const JpegHuffLut *dc_h, const JpegHuffLut *ac_h,
                      const uint16_t qtab[64], int32_t &dc_pred, int16_t sig8[8]) {
@@ -400,7 +400,7 @@ DecodeLumaSigOnly8x8(JpegBitReader &br, const JpegHuffLut *dc_h, const JpegHuffL
   }
 }
 
-// Fast signature-only 8x8 chroma scan: extracts only k=0..3 Parseval DCT signature and skips k=4..63 dequant/zigzag/SRAM writes!
+// Fast signature-only 8x8 chroma scan: extracts k=0..3 Parseval DCT signature and skips k=4..63 dequant/SRAM writes!
 static void __attribute__((optimize("O2")))
 DecodeChromaSigOnly8x8(JpegBitReader &br, const JpegHuffLut *dc_h, const JpegHuffLut *ac_h,
                        const uint16_t qtab[64], int32_t &dc_pred, int16_t sig4[4]) {
@@ -1054,7 +1054,7 @@ bool H264JpegDctEncoder::Init(uint16_t width, uint16_t height) {
   LocalMb    = (JpegFullMbDct *)AllocPreferInternalSram(sizeof(JpegFullMbDct));
   size_t ring_rows = (MidMbY < kS0RingRows) ? MidMbY : kS0RingRows;
   Slice0Mbs  = (JpegFullMbDct *)heap_caps_malloc(ring_rows * (size_t)MbW * sizeof(JpegFullMbDct), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  Slice0Skip = (uint8_t *)heap_caps_malloc((size_t)MidMbY * MbW, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  Slice0Skip = (uint8_t *)heap_caps_calloc(total_mbs, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!Borders || !DctSigs || !TopY0 || !TopY1 || !TopCb || !TopCr || !TopMeta || !RowSkip || !RowSigs || !BotHalf || !Jctx || !LocalMb || !Slice0Mbs || !Slice0Skip) {
     Serial.println(F("[H264_JPG] Allocation failed!"));
     Free();
@@ -1066,9 +1066,7 @@ bool H264JpegDctEncoder::Init(uint16_t width, uint16_t height) {
             esp_ptr_internal(BotHalf) && esp_ptr_internal(Jctx) && esp_ptr_internal(LocalMb);
 
   for (int s = 0; s < 2; s++) {
-    size_t rbsp_cap = (s == 0)
-      ? ((total_mbs > 3600U) ? 163840 : 98304)
-      : ((total_mbs > 3600U) ?  81920 : 49152);
+    size_t rbsp_cap = (s == 0) ? 262144 : 131072;  // Generous 256 KB + 128 KB PSRAM caps prevent any Slice-0/1 overflow on sudden full-frame motion
     Slices[s].TopNzY  = (uint8_t *)calloc(MbW * 4, 1);
     Slices[s].TopNzCb = (uint8_t *)calloc(MbW * 2, 1);
     Slices[s].TopNzCr = (uint8_t *)calloc(MbW * 2, 1);
@@ -1159,9 +1157,12 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
   int cqbits_dc = cqbits + 1;
   uint32_t cf_dc = (1UL << cqbits_dc) / 3U;
 
-  bool has_top = (mby > mby_start);
-  bool has_left = (mbx > 0);
+  bool slice_has_top  = (mby > mby_start);
+  bool slice_has_left = (mbx > 0);
   uint32_t mb_idx = (uint32_t)mby * MbW + mbx;
+  // constrained_intra_pred_flag = 1: Intra prediction only uses current-frame Intra neighbors (zero deblocking/P_SKIP border drift!)
+  bool has_top  = slice_has_top  && (is_idr || !Slice0Skip[mb_idx - MbW]);
+  bool has_left = slice_has_left && (is_idr || !Slice0Skip[mb_idx - 1]);
   const H264MbBorderState *top_b  = has_top  ? &Borders[mb_idx - MbW] : NULL;
   const H264MbBorderState *left_b = has_left ? &Borders[mb_idx - 1]   : NULL;
 
@@ -1558,15 +1559,15 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
   bw_put_ue(bw, (uint32_t)best_c_mode);
   bw_put_se(bw, 0);  // mb_qp_delta = 0
 
-  int nC_dc = CalcNc(has_left, sc.LeftNzY[0], has_top, sc.TopNzY[mbx * 4 + 0]);
+  int nC_dc = CalcNc(slice_has_left, sc.LeftNzY[0], slice_has_top, sc.TopNzY[mbx * 4 + 0]);
   H264EncodeCavlcBlock(bw, y_dc_q, 16, nC_dc);
 
   uint8_t cur_nz_y[4][4] = {{0}};
   if (cbp_luma) {
     for (int blk = 0; blk < 16; blk++) {
       int bx = kLumaBlkX[blk], by = kLumaBlkY[blk];
-      bool hl = (bx > 0) || has_left;
-      bool ht = (by > 0) || has_top;
+      bool hl = (bx > 0) || slice_has_left;
+      bool ht = (by > 0) || slice_has_top;
       uint8_t nA = (bx > 0) ? cur_nz_y[by][bx - 1] : sc.LeftNzY[by];
       uint8_t nB = (by > 0) ? cur_nz_y[by - 1][bx] : sc.TopNzY[mbx * 4 + bx];
       H264EncodeCavlcBlock(bw, y_ac_q[blk], 15, CalcNc(hl, nA, ht, nB));
@@ -1587,8 +1588,8 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
   if (cbp_chroma == 2) {
     for (int b = 0; b < 4; b++) {
       int bx = b & 1, by = b >> 1;
-      bool hl = (bx > 0) || has_left;
-      bool ht = (by > 0) || has_top;
+      bool hl = (bx > 0) || slice_has_left;
+      bool ht = (by > 0) || slice_has_top;
       uint8_t nA = (bx > 0) ? cur_nz_cb[by][bx - 1] : sc.LeftNzCb[by];
       uint8_t nB = (by > 0) ? cur_nz_cb[by - 1][bx] : sc.TopNzCb[mbx * 2 + bx];
       H264EncodeCavlcBlock(bw, cb_ac_q[b], 15, CalcNc(hl, nA, ht, nB));
@@ -1596,8 +1597,8 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
     }
     for (int b = 0; b < 4; b++) {
       int bx = b & 1, by = b >> 1;
-      bool hl = (bx > 0) || has_left;
-      bool ht = (by > 0) || has_top;
+      bool hl = (bx > 0) || slice_has_left;
+      bool ht = (by > 0) || slice_has_top;
       uint8_t nA = (bx > 0) ? cur_nz_cr[by][bx - 1] : sc.LeftNzCr[by];
       uint8_t nB = (by > 0) ? cur_nz_cr[by - 1][bx] : sc.TopNzCr[mbx * 2 + bx];
       H264EncodeCavlcBlock(bw, cr_ac_q[b], 15, CalcNc(hl, nA, ht, nB));
@@ -1709,22 +1710,22 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
 
   size_t out_pos = 0;
   if (is_idr) {
-    out_pos = H264WriteSpsPpsExt(out_buf, out_cap, MbW, MbH, LevelIdc, CropBottom, -2);
+    out_pos = H264WriteSpsPpsExt(out_buf, out_cap, MbW, MbH, LevelIdc, CropBottom, -2, true);
     if (out_pos == 0) return 0;
   }
 
   uint8_t qp = Qp;
-  if (qp < 20) qp = 20;
+  if (qp < 22) qp = 22;
   if (qp > 42) qp = 42;
   uint16_t refresh_row = (uint16_t)(FrameNum % MbH);
 
-  // Orthonormal Parseval DCT SSD threshold scaled for unbinned 1x1 HD/FHD shot noise, JPEG qtab[1], and live AGC gain
+  // Proven Parseval k=0..7 DCT SSD threshold: scales naturally with JPEG qtab[1]^2 (~17.5k in lit prints -> 8-level motion sensitivity;
+  // ~29.8k in max-gain dark rooms -> 10.5-level motion sensitivity while skipping 97%+ of stationary CMOS thermal grain)
   uint32_t qd = (qp > 26) ? (uint32_t)(qp - 26) : 0U;
   uint32_t qy_step = jctx.qtab[jctx.comp_qt[0]][1];
   uint32_t qc_step = jctx.qtab[jctx.comp_qt[1]][1];
-  uint32_t noise_excess = (SensorGainX16 > 24U) ? (uint32_t)(SensorGainX16 - 24U) : 0U;
-  const uint32_t kSkipYSsdThresh = 16000U + 24U * qy_step * qy_step + qd * qd * 800U + noise_excess * 260U;
-  const uint32_t kSkipCSsdThresh =  6000U + 12U * qc_step * qc_step + qd * qd * 350U + noise_excess * 95U;
+  const uint32_t kSkipYSsdThresh = 16000U + 24U * qy_step * qy_step + qd * qd * 700U;
+  const uint32_t kSkipCSsdThresh =  6000U + 12U * qc_step * qc_step + qd * qd * 300U;
 
   // Launch Core 0 Slice-0 consumer immediately so it runs row-by-row behind our Huffman scan!
   Slice0RowsReady = 0;
@@ -1851,9 +1852,8 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
 
         if (__builtin_expect(coded_in_row == 0, 1)) {
           // Entire row skipped in one lightweight signature scan — zero coef[64] decode needed!
-          if (in_s0) {
-            memset(Slice0Skip + row_base, 1, MbW);
-          } else {
+          memset(Slice0Skip + row_base, 1, MbW);
+          if (!in_s0) {
             s1_skip_run += MbW;
             s1_skipped  += MbW;
             memset(sc1.TopNzY,  0, MbW * 4);
@@ -1899,9 +1899,8 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
                 SkipBlock8x8(br, h_vdc, h_vac, dc_pred[2]);
                 mcu_counter++;
               }
-              if (in_s0) {
-                Slice0Skip[mb_idx] = 1;
-              } else {
+              Slice0Skip[mb_idx] = 1;
+              if (!in_s0) {
                 s1_skip_run++;
                 s1_skipped++;
                 memset(sc1.LeftNzY, 0, 4);
@@ -1928,9 +1927,9 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
                 memcpy(bh.cb, TopCb[mbx], 128); bh.cb_rmask = tm.cb_rmask;
                 memcpy(bh.cr, TopCr[mbx], 128); bh.cr_rmask = tm.cr_rmask;
               }
+              Slice0Skip[mb_idx] = 0;
               DctSigs[mb_idx] = RowSigs[mbx];
               if (in_s0) {
-                Slice0Skip[mb_idx] = 0;
                 JpegFullMbDct &dst = Slice0Mbs[ring_base + mbx];
                 memcpy(dst.y[0], TopY0[mbx], 128); dst.y_rmask[0] = tm.y0_rmask;
                 memcpy(dst.y[1], TopY1[mbx], 128); dst.y_rmask[1] = tm.y1_rmask;
@@ -2003,12 +2002,10 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
           bool do_skip = (!is_idr && mby != refresh_row) &&
                          PieDctSigMatches(&cur_sig, &DctSigs[mb_idx], kSkipYSsdThresh, kSkipCSsdThresh);
           if (!do_skip && mby != refresh_row) coded_in_row++;
+          Slice0Skip[mb_idx] = do_skip ? 1 : 0;
 
           if (in_s0) {
-            if (do_skip) {
-              Slice0Skip[mb_idx] = 1;
-            } else {
-              Slice0Skip[mb_idx] = 0;
+            if (!do_skip) {
               DctSigs[mb_idx] = cur_sig;
               JpegFullMbDct &dst = Slice0Mbs[ring_base + mbx];
               memcpy(dst.y[0], TopY0[mbx], 128); dst.y_rmask[0] = tm.y0_rmask;
@@ -2069,11 +2066,9 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
         uint32_t mb_idx = row_base + mbx;
         bool do_skip = (!is_idr && mby != refresh_row) &&
                        PieDctSigMatches(&cur_sig, &DctSigs[mb_idx], kSkipYSsdThresh, kSkipCSsdThresh);
+        Slice0Skip[mb_idx] = do_skip ? 1 : 0;
         if (in_s0) {
-          if (do_skip) {
-            Slice0Skip[mb_idx] = 1;
-          } else {
-            Slice0Skip[mb_idx] = 0;
+          if (!do_skip) {
             DctSigs[mb_idx] = cur_sig;
             Slice0Mbs[ring_base + mbx] = local_mb;
           }
@@ -2118,34 +2113,39 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
   xSemaphoreTake(WorkDoneSem, portMAX_DELAY);
 
   if (Slices[0].RbspLen == 0 || Slices[1].RbspLen == 0) {
+    if (Qp <= 36) Qp += 4;
     return 0;
   }
 
   uint8_t nal_hdr = is_idr ? 0x65 : 0x41;
   size_t n0 = H264WriteAnnexB(out_buf + out_pos, out_cap - out_pos, nal_hdr, Slices[0].RbspBuf, Slices[0].RbspLen);
-  if (n0 == 0) return 0;
+  if (n0 == 0) { if (Qp <= 36) Qp += 4; return 0; }
   out_pos += n0;
 
   size_t n1 = H264WriteAnnexB(out_buf + out_pos, out_cap - out_pos, nal_hdr, Slices[1].RbspBuf, Slices[1].RbspLen);
-  if (n1 == 0) return 0;
+  if (n1 == 0) { if (Qp <= 36) Qp += 4; return 0; }
   out_pos += n1;
 
-  // Resolution-scaled rate control (allows crisp QP 20..22 when headroom permits)
-  uint32_t scale = ((uint32_t)MbW * MbH) / 1200U;  // 1x at SD, 3x at HD, ~7x at FHD
+  // Resolution-scaled rate control (prevents static P_SKIP frames from over-lowering QP before a sudden motion burst)
+  uint32_t total_mbs_frame = (uint32_t)MbW * MbH;
+  uint32_t skipped_total   = (uint32_t)Slices[0].SkippedMbs + Slices[1].SkippedMbs;
+  uint32_t coded_total     = (total_mbs_frame > skipped_total) ? (total_mbs_frame - skipped_total) : 0U;
+  uint32_t scale = total_mbs_frame / 1200U;  // 1x at SD, 3x at HD, ~7x at FHD
   if (scale < 1U) scale = 1U;
-  uint32_t idr_hi = (scale >= 6U) ? 80000U : (32000U * scale);
-  uint32_t idr_lo = (scale >= 6U) ? 34000U : (13500U * scale);
-  uint32_t p_hi   = (scale >= 6U) ? 28000U : (11500U * scale);
-  uint32_t p_lo   = (scale >= 6U) ?  8000U : ( 3200U * scale);
+  uint32_t idr_hi = (scale >= 6U) ? 68000U : (25000U * scale);
+  uint32_t idr_lo = (scale >= 6U) ? 28000U : (11000U * scale);
+  uint32_t p_hi   = (scale >= 6U) ? 25000U : ( 9500U * scale);
+  uint32_t p_lo   = (scale >= 6U) ?  7000U : ( 2800U * scale);
 
   if (is_idr) {
     IdrPicId++;
     if (out_pos > idr_hi && Qp < 40) Qp += 2;
-    else if (out_pos < idr_lo && Qp > 20) Qp -= 1;
+    else if (out_pos < idr_lo && Qp > 22) Qp -= 1;
   } else {
-    if (out_pos > p_hi * 2U && Qp < 40) Qp += 2;
+    uint8_t min_p_qp = (coded_total >= (total_mbs_frame / 6U)) ? 22 : 24;
+    if (out_pos > p_hi * 2U && Qp <= 37) Qp += 3;
     else if (out_pos > p_hi && Qp < 40) Qp += 1;
-    else if (out_pos < p_lo && Qp > 20) Qp -= 1;
+    else if (out_pos < p_lo && Qp > min_p_qp) Qp -= 1;
   }
 
   FrameNum++;

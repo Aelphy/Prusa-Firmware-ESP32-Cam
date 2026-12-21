@@ -416,7 +416,7 @@ void Server_InitWebServer_WebPages() {
     job.jq      = job.auto_jq ? ((job.fs_mode == 2) ? 36 : 26)
                               : (uint8_t)request->getParam("jq")->value().toInt();
     job.r3036   = request->hasParam("r3036") ? request->getParam("r3036")->value().toInt()          : -1;
-    job.out_cap = 524288;
+    job.out_cap = 786432;
     job.out_buf = (uint8_t *)heap_caps_malloc(job.out_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     job.done_sem = xSemaphoreCreateBinary();
 

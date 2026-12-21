@@ -108,10 +108,16 @@ static bool ParseXorAddrAttr(const uint8_t *val, uint16_t alen,
 
 static bool SendDatagramWithPacing(int sock, const uint8_t *data, size_t len, const struct sockaddr_in *dst) {
   if (sock < 0 || !dst) return false;
+  static uint8_t s_burst_cnt = 0;
   for (int attempt = 0; attempt < 32; attempt++) {
     int ret = sendto(sock, data, len, 0, (const struct sockaddr *)dst, sizeof(*dst));
     if (ret == (int)len) {
-      esp_rom_delay_us(25);   // Light Wi-Fi MAC TX pacing; ENOMEM backoff below handles TX ring saturation
+      // Smooth Wi-Fi MAC TX pacing (~90 us/pkt + brief drain every 16 pkts) prevents lwIP/Wi-Fi silent UDP drops on large motion bursts
+      if ((++s_burst_cnt & 15U) == 0U) {
+        esp_rom_delay_us(260);
+      } else {
+        esp_rom_delay_us(90);
+      }
       return true;
     }
     if (errno == ENOMEM || errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -1244,7 +1250,7 @@ void WebRtcSession::TaskLoop() {
     Active = false;
     return;
   }
-  FrameBufCap = 229376;  // 224 KB supports SD, HD (720p), and FHD (1080p) IDR keyframes
+  FrameBufCap = 393216;  // 384 KB supports full-motion HD/FHD frames and IDR keyframes without overflow
   FrameBuf = (uint8_t *)heap_caps_malloc(FrameBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
   // Send SDP Offer back via Socket.IO callback
@@ -1474,19 +1480,27 @@ void WebRtcSession::TaskLoop() {
         if (!UseJpegDct) {
           if (fb->len >= 640 * 480 * 2) {
             flen = Encoder.EncodeYuyvFrame(fb->buf, FrameBuf, FrameBufCap, send_idr, &st);
-            ForceIdr = false;
+            if (flen > 0) ForceIdr = false;
+            else ForceIdr = true;
           }
         } else {
           if (fb->len >= 256) {
             flen = JpegEncoder.EncodeJpegFrame(fb->buf, fb->len, FrameBuf, FrameBufCap, send_idr, &st);
-            if (flen > 0) ForceIdr = false;
+            if (flen > 0) {
+              ForceIdr = false;
+            } else {
+              // Frame failed/overflowed after updating internal signatures/borders -> force IDR on next frame to prevent decoder desync!
+              ForceIdr = true;
+            }
           }
         }
         SystemCamera.ReturnWebRtcYuvFrame(fb);
 
         if (flen > 0) {
           uint32_t ts_90khz = (uint32_t)((uint64_t)(millis() - StartMs) * 90ULL);
-          WebRtcSrtpSendH264Frame(&Srtp, FrameBuf, flen, ts_90khz, StaticSendToPeer, this);
+          if (!WebRtcSrtpSendH264Frame(&Srtp, FrameBuf, flen, ts_90khz, StaticSendToPeer, this)) {
+            ForceIdr = true;  // Recover immediately if any FU-A UDP packet failed to send
+          }
           fps_window_frames++;
           if (st.is_idr || fps_window_frames >= 30) {
             uint32_t win_dt = millis() - fps_window_ms;
