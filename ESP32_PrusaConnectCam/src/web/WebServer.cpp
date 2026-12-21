@@ -421,7 +421,7 @@ void Server_InitWebServer_WebPages() {
     job.done_sem = xSemaphoreCreateBinary();
 
     if (!job.out_buf || !job.done_sem ||
-        xTaskCreatePinnedToCore(WebRtcBenchCore1Task, "WebRtcBench", 10240, &job, 4, NULL, 1) != pdPASS) {
+        xTaskCreatePinnedToCore(WebRtcBenchCore1Task, "WebRtcBench", 10240, &job, 2, NULL, 1) != pdPASS) {
       if (job.done_sem) vSemaphoreDelete(job.done_sem);
       if (job.out_buf) heap_caps_free(job.out_buf);
       request->send(500, "text/plain", "Bench task spawn failed");

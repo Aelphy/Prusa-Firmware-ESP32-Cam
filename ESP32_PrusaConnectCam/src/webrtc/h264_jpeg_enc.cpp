@@ -991,6 +991,7 @@ H264JpegDctEncoder::H264JpegDctEncoder() {
   Slice0Skip = NULL;
   memset(Slices, 0, sizeof(Slices));
   WorkerTask = NULL;
+  ProducerTask = NULL;
   WorkStartSem = WorkDoneSem = NULL;
   WorkerExit = false;
   Slice0RowsReady = 0;
@@ -1085,7 +1086,7 @@ bool H264JpegDctEncoder::Init(uint16_t width, uint16_t height) {
   WorkDoneSem  = xSemaphoreCreateBinary();
   WorkerExit = false;
   if (!WorkStartSem || !WorkDoneSem ||
-      xTaskCreatePinnedToCore(H264JpegCore0Entry, "H264JpgC0", 6144, this, 5, &WorkerTask, 0) != pdPASS) {
+      xTaskCreatePinnedToCore(H264JpegCore0Entry, "H264JpgC0", 6144, this, 1, &WorkerTask, 0) != pdPASS) {
     Serial.println(F("[H264_JPG] Core 0 worker creation failed!"));
     WorkerTask = NULL;
     Free();
@@ -1649,7 +1650,7 @@ H264JpegDctEncoder::EncodeSlice0Worker() {
 
   for (uint16_t mby = 0; mby < MidMbY; mby++) {
     while (Slice0RowsReady <= mby && !JobAbort) {
-      taskYIELD();
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));
     }
     if (JobAbort) return;
 
@@ -1680,6 +1681,9 @@ H264JpegDctEncoder::EncodeSlice0Worker() {
     }
     __sync_synchronize();
     Slice0RowsConsumed = mby + 1U;
+    if (ProducerTask) {
+      xTaskNotifyGive(ProducerTask);
+    }
   }
 
   if (!is_idr && skip_run > 0) {
@@ -1729,6 +1733,9 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
   JobIsIdr = is_idr;
   JobIs420 = jctx.is_420;
   JobQp = qp;
+  ProducerTask = xTaskGetCurrentTaskHandle();
+  xTaskNotifyStateClear(NULL);
+  if (WorkerTask) xTaskNotifyStateClear(WorkerTask);
   __sync_synchronize();
   xSemaphoreGive(WorkStartSem);
 
@@ -1784,8 +1791,7 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
     bool in_s0 = (mby < MidMbY);
     if (in_s0) {
       while ((uint16_t)(mby - Slice0RowsConsumed) >= kS0RingRows) {
-        if (xPortGetCoreID() == 0) vTaskDelay(1);
-        else taskYIELD();
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));
       }
     } else {
       memset(sc1.LeftNzY, 0, 4);
@@ -2096,6 +2102,9 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
     if (in_s0) {
       __sync_synchronize();
       Slice0RowsReady = mby + 1;
+      if (WorkerTask) {
+        xTaskNotifyGive(WorkerTask);
+      }
     }
   }
 

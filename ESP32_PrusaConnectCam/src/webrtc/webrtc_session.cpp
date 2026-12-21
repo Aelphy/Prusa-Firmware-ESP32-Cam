@@ -1070,7 +1070,7 @@ void WebRtcSession::OnRequest(const char *req_id, uint32_t fps, uint32_t ttl_sec
           (int)IceCfg.has_turn, (unsigned)strlen(IceCfg.turn_user), (int)IceCfg.relay_only);
   xSemaphoreGive(Lock);
 
-  xTaskCreatePinnedToCore(WebRtcTaskEntry, "WebRtcTask", 10240, this, 5, &TaskHandle, 1);
+  xTaskCreatePinnedToCore(WebRtcTaskEntry, "WebRtcTask", 10240, this, 2, &TaskHandle, 1);
 }
 
 void WebRtcSession::OnAnswer(const char *sdp_str) {
@@ -1257,6 +1257,7 @@ void WebRtcSession::TaskLoop() {
   uint32_t frame_interval_ms = 1000 / TargetFps;
   uint32_t fps_window_ms = millis();
   uint32_t fps_window_frames = 0;
+  uint32_t last_yield_ms = millis();
 
   while (!StopRequested && (millis() - StartMs) < (TtlSec * 1000UL)) {
     uint32_t now = millis();
@@ -1511,12 +1512,13 @@ void WebRtcSession::TaskLoop() {
       }
     }
 
-    if (!did_frame) {
+    if (!did_frame || (millis() - last_yield_ms >= 80UL)) {
       vTaskDelay(1);
+      last_yield_ms = millis();
     }
   }
 
-  Serial.println(F("[WEBRTC] Session ended, restoring JPEG camera mode"));
+  LogDiag("[WEBRTC] Session ended (stop=%d), restoring JPEG camera mode\n", (int)StopRequested);
   if (YuvStarted) {
     SystemCamera.StopWebRtcYuv();
     YuvStarted = false;

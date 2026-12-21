@@ -145,6 +145,7 @@ private:
   H264JpegSliceCtx   Slices[2];
 
   TaskHandle_t       WorkerTask;
+  TaskHandle_t       ProducerTask;
   SemaphoreHandle_t  WorkStartSem;
   SemaphoreHandle_t  WorkDoneSem;
   volatile bool      WorkerExit;

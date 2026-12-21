@@ -153,8 +153,9 @@ void setup() {
   }
   xTaskCreatePinnedToCore(System_TaskWiFiWatchdog, "WiFiWatchdog", 2900, NULL, 8, &Task_WiFiWatchdog, 0); /*function, description, stack size, parameters, priority, task handle, core*/
   ESP_ERROR_CHECK(esp_task_wdt_add(Task_WiFiWatchdog));
-  /* SocketIo: the TLS handshake runs in this task (the same as the OTA in SystemNtpOtaUpdate). Not in the WDG, the TLS handshake timeout of the library is 120 s */
-  xTaskCreatePinnedToCore(System_TaskSocketIo, "SocketIo", 6400, NULL, 2, &Task_SocketIo, 0); /*function, description, stack size, parameters, priority, task handle, core*/
+  /* SocketIo: the TLS handshake runs in this task (the same as the OTA in SystemNtpOtaUpdate). Not in the WDG, the TLS handshake timeout of the library is 120 s.
+     Priority 6 keeps Socket.IO control/ACKs responsive (<1 ms) even while Dual-Core H.264 video workers run on Core 0 + Core 1. */
+  xTaskCreatePinnedToCore(System_TaskSocketIo, "SocketIo", 6400, NULL, 6, &Task_SocketIo, 0); /*function, description, stack size, parameters, priority, task handle, core*/
   //xTaskCreatePinnedToCore(System_TaskSdCardRemove, "SdCardRemove", 3000, NULL, 9, &Task_SdCardFileRemove, 0);                   /*function, description, stack size, parameters, priority, task handle, core*/
   //esp_task_wdt_add(Task_SdCardFileRemove);
   /* stack size of the async_tcp task (web server) is set in the build_opt.h: -DCONFIG_ASYNC_TCP_STACK_SIZE */

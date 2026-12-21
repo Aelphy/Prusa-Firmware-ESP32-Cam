@@ -882,7 +882,7 @@ bool H264PieEncoder::Init(uint16_t width, uint16_t height) {
   WorkDoneSem  = xSemaphoreCreateBinary();
   WorkerExit = false;
   if (!WorkStartSem || !WorkDoneSem ||
-      xTaskCreatePinnedToCore(H264Core0WorkerEntry, "H264Core0", 6144, this, 5, &WorkerTask, 0) != pdPASS) {
+      xTaskCreatePinnedToCore(H264Core0WorkerEntry, "H264Core0", 6144, this, 1, &WorkerTask, 0) != pdPASS) {
     Serial.println(F("[H264_PIE] Core 0 worker creation failed!"));
     WorkerTask = NULL;
     Free();
