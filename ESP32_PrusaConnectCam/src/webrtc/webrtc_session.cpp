@@ -109,7 +109,7 @@ static bool ParseXorAddrAttr(const uint8_t *val, uint16_t alen,
 static bool SendDatagramWithPacing(int sock, const uint8_t *data, size_t len, const struct sockaddr_in *dst) {
   if (sock < 0 || !dst) return false;
   static uint8_t s_burst_cnt = 0;
-  for (int attempt = 0; attempt < 32; attempt++) {
+  for (int attempt = 0; attempt < 64; attempt++) {
     int ret = sendto(sock, data, len, 0, (const struct sockaddr *)dst, sizeof(*dst));
     if (ret == (int)len) {
       // Smooth Wi-Fi MAC TX pacing (~90 us/pkt + brief drain every 16 pkts) prevents lwIP/Wi-Fi silent UDP drops on large motion bursts
@@ -1392,7 +1392,7 @@ void WebRtcSession::TaskLoop() {
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
           bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
-          active_jq = is_fhd ? 36 : 26;
+          active_jq = is_fhd ? 30 : 22;
           // Initialize camera GDMA descriptors FIRST so contiguous internal DMA RAM is never fragmented by encoder scratch rows!
           ok = SystemCamera.StartWebRtcJpeg(tfs, active_jq) && JpegEncoder.Init(StreamW, StreamH);
         }
@@ -1444,7 +1444,7 @@ void WebRtcSession::TaskLoop() {
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
           bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
-          ActiveJpegQuality = is_fhd ? 36 : 26;
+          ActiveJpegQuality = is_fhd ? 30 : 22;
           ok = SystemCamera.StartWebRtcJpeg(tfs, ActiveJpegQuality) && JpegEncoder.Init(StreamW, StreamH);
         }
         if (!ok) {

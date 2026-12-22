@@ -1777,11 +1777,11 @@ uint8_t Camera::UpdateWebRtcAdaptiveJpegQuality(bool is_fhd, uint8_t *io_cur_jq)
 
   uint8_t target_jq;
   if (gain_x16 <= 36U) {
-    target_jq = is_fhd ? 30 : 20;  // Bright light (<= 2.25x gain): fine qs for sharp print lines
-  } else if (gain_x16 <= 96U) {
-    target_jq = is_fhd ? 38 : 27;  // Moderate indoor light (<= 6.0x gain)
+    target_jq = is_fhd ? 24 : 18;  // Bright light (<= 2.25x gain): ultra-clean 8x8 JPEG blocks
+  } else if (gain_x16 <= 112U) {
+    target_jq = is_fhd ? 30 : 22;  // Normal indoor light (<= 7.0x gain)
   } else {
-    target_jq = is_fhd ? 46 : 34;  // High-ISO low light (> 6.0x gain): suppress CMOS thermal snow upstream
+    target_jq = is_fhd ? 37 : 26;  // Dim indoor / high-gain (> 7.0x gain): trims 16x-gain thermal noise without coarse 8x8 squares
   }
 
   if (io_cur_jq && *io_cur_jq != target_jq && s->set_quality) {

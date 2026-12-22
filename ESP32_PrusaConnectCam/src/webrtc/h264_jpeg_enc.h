@@ -30,16 +30,25 @@ struct alignas(16) H264MbDctSig {
   int16_t c_sig[4][4];
 };
 
-// Compact 56-byte per-MCU top-row metadata so all 5 top-row arrays fit in <=15 KB internal L1 SRAM blocks
+struct JpegMcuCkpt {
+  const uint8_t *ptr;
+  uint64_t       bit_buf;
+  int16_t        dc0;
+  int16_t        dc1;
+  int16_t        dc2;
+  int8_t         bit_cnt;
+  uint8_t        marker_hit;
+};
+
+// Compact 40-byte per-MCU top-row checkpoint + mask metadata (<=4.8 KB in internal L1 SRAM, eliminating full-row Huffman re-scans)
 struct TopHalfMeta {
-  int16_t  y0_sig[8];
-  int16_t  y1_sig[8];
-  int16_t  cb_sig[4];
-  int16_t  cr_sig[4];
-  uint16_t y0_rmask;  // (cmask << 8) | rmask
-  uint16_t y1_rmask;
-  uint16_t cb_rmask;
-  uint16_t cr_rmask;
+  JpegMcuCkpt ckpt;
+  uint16_t    y0_rmask;  // (cmask << 8) | rmask
+  uint16_t    y1_rmask;
+  uint16_t    cb_rmask;
+  uint16_t    cr_rmask;
+  uint8_t     top_full;
+  uint8_t     top_match;
 };
 
 // Decoded dequantized DCT blocks for one 16x8 bottom MCU (YUV422) in internal SRAM
