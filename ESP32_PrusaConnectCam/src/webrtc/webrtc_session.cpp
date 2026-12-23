@@ -1392,7 +1392,7 @@ void WebRtcSession::TaskLoop() {
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
           bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
-          active_jq = is_fhd ? 30 : 22;
+          active_jq = is_fhd ? 29 : 21;
           // Initialize camera GDMA descriptors FIRST so contiguous internal DMA RAM is never fragmented by encoder scratch rows!
           ok = SystemCamera.StartWebRtcJpeg(tfs, active_jq) && JpegEncoder.Init(StreamW, StreamH);
         }
@@ -1444,7 +1444,7 @@ void WebRtcSession::TaskLoop() {
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
           bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
-          ActiveJpegQuality = is_fhd ? 30 : 22;
+          ActiveJpegQuality = is_fhd ? 29 : 21;
           ok = SystemCamera.StartWebRtcJpeg(tfs, ActiveJpegQuality) && JpegEncoder.Init(StreamW, StreamH);
         }
         if (!ok) {

@@ -80,18 +80,26 @@ struct JpegFullMbDct {
 struct H264MbEncodeScratch {
   int32_t w16[4][4][16];
   int32_t cw4_all[2][4][16];
-  int16_t y_ac_q[16][15];
+  union {
+    int16_t y_ac_q[16][15];
+    int16_t y_i4_q[16][16];
+  };
   int16_t cb_ac_q[4][15];
   int16_t cr_ac_q[4][15];
 };
 
 struct H264JpegSliceCtx {
-  uint8_t *TopNzY;    // MbW * 4
-  uint8_t *TopNzCb;   // MbW * 2
-  uint8_t *TopNzCr;   // MbW * 2
+  uint8_t *TopNzY;       // MbW * 4
+  uint8_t *TopNzCb;      // MbW * 2
+  uint8_t *TopNzCr;      // MbW * 2
+  uint8_t *TopIsI4x4;    // MbW (1 = I_4x4, 0 = I_16x16 / P_SKIP)
+  uint8_t *TopI4x4Modes; // MbW * 4 (bottom-row 4x4 modes by=3, bx=0..3)
   uint8_t  LeftNzY[4];
   uint8_t  LeftNzCb[2];
   uint8_t  LeftNzCr[2];
+  uint8_t  LeftIsI4x4;
+  uint8_t  LeftI4x4Modes[4];
+  uint8_t  CurrQp;
   H264MbEncodeScratch *MbScratch;
 
   uint8_t *RbspBuf;

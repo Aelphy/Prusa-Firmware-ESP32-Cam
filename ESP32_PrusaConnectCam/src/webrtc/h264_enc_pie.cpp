@@ -965,7 +965,31 @@ size_t H264WriteSpsPpsExt(uint8_t *out_buf, size_t out_cap,
   } else {
     bw_put(&bw, 0, 1);                    // frame_cropping_flag = 0
   }
-  bw_put(&bw, 0, 1);          // vui_parameters_present_flag
+  // Annex-E VUI: full-range [0..255] ITU-R BT.601 (matches OV3660 JFIF/ISP YCbCr, preventing <16 shadow crush,
+  // >235 highlight clipping, and 720p/1080p BT.709 hue shift) + zero-reorder-frame low-latency decoder hint!
+  bw_put(&bw, 1, 1);          // vui_parameters_present_flag = 1
+  bw_put(&bw, 0, 1);          // aspect_ratio_info_present_flag = 0
+  bw_put(&bw, 0, 1);          // overscan_info_present_flag = 0
+  bw_put(&bw, 1, 1);          // video_signal_type_present_flag = 1
+  bw_put(&bw, 5, 3);          // video_format = 5 (Unspecified)
+  bw_put(&bw, 1, 1);          // video_full_range_flag = 1 (0..255 PC/JFIF full range)
+  bw_put(&bw, 1, 1);          // colour_description_present_flag = 1
+  bw_put(&bw, 6, 8);          // colour_primaries = 6 (SMPTE 170M / BT.601)
+  bw_put(&bw, 6, 8);          // transfer_characteristics = 6 (SMPTE 170M / BT.601)
+  bw_put(&bw, 6, 8);          // matrix_coefficients = 6 (SMPTE 170M / BT.601)
+  bw_put(&bw, 0, 1);          // chroma_loc_info_present_flag = 0
+  bw_put(&bw, 0, 1);          // timing_info_present_flag = 0
+  bw_put(&bw, 0, 1);          // nal_hrd_parameters_present_flag = 0
+  bw_put(&bw, 0, 1);          // vcl_hrd_parameters_present_flag = 0
+  bw_put(&bw, 0, 1);          // pic_struct_present_flag = 0
+  bw_put(&bw, 1, 1);          // bitstream_restriction_flag = 1
+  bw_put(&bw, 1, 1);          // motion_vectors_over_pic_boundaries_flag = 1
+  bw_put_ue(&bw, 0);          // max_bytes_per_pic_denom
+  bw_put_ue(&bw, 0);          // max_bits_per_mb_denom
+  bw_put_ue(&bw, 10);         // log2_max_mv_length_horizontal
+  bw_put_ue(&bw, 10);         // log2_max_mv_length_vertical
+  bw_put_ue(&bw, 0);          // max_num_reorder_frames = 0 (zero B-frame reorder latency)
+  bw_put_ue(&bw, 1);          // max_dec_frame_buffering = 1
   size_t len = bw_finish_rbsp(&bw);
   size_t n = H264WriteAnnexB(out_buf + pos, out_cap - pos, 0x67, tmp, len);
   if (n == 0) return 0;

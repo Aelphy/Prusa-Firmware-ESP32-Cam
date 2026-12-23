@@ -433,6 +433,9 @@ void Camera::ApplyCameraCfg() {
   }
   if (OV3660_PID != sensor->id.PID) {
     sensor->set_gainceiling(sensor, (gainceiling_t)0); // maximum gain 0 to 6 (on OV3660, 0 writes 0x0000 to 0x3A18/0x3A19 -> 0x gain / black image)
+  } else {
+    // On OV3660, set_gainceiling writes raw 10-bit 0x3A18:0x3A19; cap at 0x0138 (19.5x) instead of 0x03F8 (64x runaway digital noise!)
+    sensor->set_gainceiling(sensor, (gainceiling_t)0x0138);
   }
   sensor->set_bpc(sensor, bpc);                       // bad pixel correction 0 = disable , 1 = enable
   sensor->set_wpc(sensor, wpc);                       // white pixel correction 0 = disable , 1 = enable
@@ -443,9 +446,12 @@ void Camera::ApplyCameraCfg() {
   sensor->set_dcw(sensor, 1);                         // 0 = disable , 1 = enable
   sensor->set_colorbar(sensor, 0);                    // external collor lines, 0 = disable , 1 = enable
   if (OV3660_PID == sensor->id.PID && sensor->set_reg) {
-    // Keep OV3660 ISP in Gain-Adaptive Auto-Denoise + Auto-Sharpness mode (0x5308[6,4] = 0)
-    // and strengthen low-light bilateral denoise slope (0x5304/0x5305) without blurring bright scenes:
+    // Keep OV3660 ISP in Gain-Adaptive Auto-Denoise + Auto-Sharpness mode (0x5308[6,4] = 0),
+    // crisp low-gain auto-sharpness upper limit (0x5302 = 0x12) with low high-gain floor (0x5303 = 0x04 so analog gain never sharpens grain!),
+    // and strong low-light bilateral denoise slope (0x5304/0x5305):
     sensor->set_reg(sensor, 0x5308, 0x50, 0x00);
+    sensor->set_reg(sensor, 0x5302, 0xFF, 0x12);
+    sensor->set_reg(sensor, 0x5303, 0xFF, 0x04);
     sensor->set_reg(sensor, 0x5304, 0xFF, 0x0C);
     sensor->set_reg(sensor, 0x5305, 0xFF, 0x44);
   }
@@ -1698,10 +1704,13 @@ bool Camera::StartWebRtcYuv(uint16_t width, uint16_t height) {
 
   ApplyCameraCfg();
   sensor_t *s = esp_camera_sensor_get();
-  if (s && s->id.PID == OV3660_PID && s->set_pll) {
-    // Override esp32-camera's legacy 4.44-fps classic-ESP32 YUV422 PLL throttle:
-    // 20 MHz XCLK -> VCO=300 MHz, PLLCLK=120 MHz, SYSCLK=30 MHz (~16.7 fps), PCLK=20 MHz (glitch-free DVP)
-    s->set_pll(s, 0, 15, 1, 0, 0, 3, 1, 3);
+  if (s && s->id.PID == OV3660_PID) {
+    if (s->set_gainceiling) s->set_gainceiling(s, (gainceiling_t)0x0138); // 19.5x gain cap prevents 64x digital grain storm without dropping FPS
+    if (s->set_pll) {
+      // Override esp32-camera's legacy 4.44-fps classic-ESP32 YUV422 PLL throttle:
+      // 20 MHz XCLK -> VCO=300 MHz, PLLCLK=120 MHz, SYSCLK=30 MHz (~16.7 fps), PCLK=20 MHz (glitch-free DVP)
+      s->set_pll(s, 0, 15, 1, 0, 0, 3, 1, 3);
+    }
   }
   WebRtcYuvMode = true;
   xSemaphoreGive(frameBufferSemaphore);
@@ -1747,6 +1756,8 @@ bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality, uint32_t xclk
   ApplyCameraCfg();
   sensor_t *s = esp_camera_sensor_get();
   if (s && s->id.PID == OV3660_PID) {
+    // Note: do NOT force set_aec2(1) here — on OV3660, 0x3A00[2] enables night-mode dummy-line insertion (dropping 21.77 fps -> 8.77 fps)!
+    if (s->set_gainceiling) s->set_gainceiling(s, (gainceiling_t)0x0138); // Cap WebRTC gain at 19.5x (16x analog + 1.22x max digital, zero 64x digital speckle)
     // For 16:9 HD/FHD (1092 active rows, default VTS=1322 with 230 blanking lines), trim VTS to 1124 (0x0464)
     // for +18% faster readout (~21.2-21.7 fps max in lit scenes) while keeping stock rock-solid JPEG PLL:
     if ((fs == FRAMESIZE_HD || fs == FRAMESIZE_FHD) && s->set_reg) {
@@ -1776,12 +1787,12 @@ uint8_t Camera::UpdateWebRtcAdaptiveJpegQuality(bool is_fhd, uint8_t *io_cur_jq)
   uint32_t gain_x16 = mult * (16U + (uint32_t)(raw & 0x0F));
 
   uint8_t target_jq;
-  if (gain_x16 <= 36U) {
-    target_jq = is_fhd ? 24 : 18;  // Bright light (<= 2.25x gain): ultra-clean 8x8 JPEG blocks
-  } else if (gain_x16 <= 112U) {
-    target_jq = is_fhd ? 30 : 22;  // Normal indoor light (<= 7.0x gain)
+  if (gain_x16 <= 32U) {
+    target_jq = is_fhd ? 24 : 18;  // Bright LED / daylight (<= 2.0x gain): razor-sharp 8x8 JPEG DCT blocks
+  } else if (gain_x16 <= 72U) {
+    target_jq = is_fhd ? 29 : 21;  // Well-lit indoor (<= 4.5x gain)
   } else {
-    target_jq = is_fhd ? 37 : 26;  // Dim indoor / high-gain (> 7.0x gain): trims 16x-gain thermal noise without coarse 8x8 squares
+    target_jq = is_fhd ? 35 : 24;  // Normal/dim indoor (> 4.5x gain): clean detail without encoding high-gain sensor grain
   }
 
   if (io_cur_jq && *io_cur_jq != target_jq && s->set_quality) {

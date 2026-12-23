@@ -413,7 +413,7 @@ void Server_InitWebServer_WebPages() {
     job.xclk    = request->hasParam("xclk")  ? (uint32_t)request->getParam("xclk")->value().toInt() : 20000000UL;
     job.auto_jq = !request->hasParam("jq");
     job.fs_mode = request->hasParam("fs")    ? request->getParam("fs")->value().toInt()             : 1; // 1=HD, 2=FHD
-    job.jq      = job.auto_jq ? ((job.fs_mode == 2) ? 36 : 26)
+    job.jq      = job.auto_jq ? ((job.fs_mode == 2) ? 29 : 21)
                               : (uint8_t)request->getParam("jq")->value().toInt();
     job.r3036   = request->hasParam("r3036") ? request->getParam("r3036")->value().toInt()          : -1;
     job.out_cap = 786432;
