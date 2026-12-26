@@ -1146,7 +1146,7 @@ bool H264JpegDctEncoder::Init(uint16_t width, uint16_t height) {
   LevelIdc = (total_mbs <= 1620U) ? 30 : ((total_mbs <= 3600U) ? 31 : 40);
   FrameNum = 0;
   IdrPicId = 0;
-  Qp = (total_mbs > 3600U) ? 24 : 23;
+  Qp = (total_mbs > 3600U) ? 22 : 21;
   SensorGainX16 = 16;
 
   Borders    = (H264MbBorderState *)heap_caps_calloc(total_mbs, sizeof(H264MbBorderState), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1176,7 +1176,7 @@ bool H264JpegDctEncoder::Init(uint16_t width, uint16_t height) {
             esp_ptr_internal(BotHalf) && esp_ptr_internal(Jctx) && esp_ptr_internal(LocalMb);
 
   for (int s = 0; s < 2; s++) {
-    size_t rbsp_cap = (s == 0) ? 262144 : 131072;  // Generous 256 KB + 128 KB PSRAM caps prevent any Slice-0/1 overflow on sudden full-frame motion
+    size_t rbsp_cap = (s == 0) ? 327680 : 163840;  // 320 KB + 160 KB PSRAM caps support high-detail QP 15-19 frames without overflow
     Slices[s].TopNzY       = (uint8_t *)calloc(MbW * 4, 1);
     Slices[s].TopNzCb      = (uint8_t *)calloc(MbW * 2, 1);
     Slices[s].TopNzCr      = (uint8_t *)calloc(MbW * 2, 1);
@@ -1362,18 +1362,18 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
   }
 
   // Per-macroblock Edge & Variance Adaptive Quantization (mb_qp_delta):
-  // Sharp contours/rods/text get -2..-3 QP (~30% finer Qstep), while flat high-gain walls avoid wasting bits on thermal grain!
+  // Sharp contours/rods/text get -2..-3 QP (down to QP 15, ~45% finer Qstep!), while flat high-gain walls avoid wasting bits on grain!
   int32_t dc_spread = dc_max - dc_min;
   int eff_qp_i = (int)qp;
-  if (dc_spread >= 448) {
+  if (dc_spread >= 320) {
     eff_qp_i -= 3;
-  } else if (dc_spread >= 192 || ac_l1 >= 1500U) {
+  } else if (dc_spread >= 160 || ac_l1 >= 1200U) {
     eff_qp_i -= 1;
   } else if (dc_spread < 80 && ac_l1 < 420U && SensorGainX16 >= 144U) {
     eff_qp_i += 1;
   }
-  if (eff_qp_i < 18) eff_qp_i = 18;
-  if (eff_qp_i > 30) eff_qp_i = 30;
+  if (eff_qp_i < 15) eff_qp_i = 15;
+  if (eff_qp_i > 29) eff_qp_i = 29;
   uint8_t eff_qp = (uint8_t)eff_qp_i;
 
   int qp_div6 = eff_qp / 6, qp_mod6 = eff_qp % 6;
@@ -1398,8 +1398,8 @@ H264JpegDctEncoder::EncodeCodedMb(int slice_idx, uint16_t mbx, uint16_t mby, uin
   uint8_t y_i4_nz[16];
   uint8_t cbp_luma4 = 0;
 
-  // 3A. Compressed-Domain Intra_4x4 (modes 0=Vert, 1=Horz, 2=DC) on high-contrast edge macroblocks (eliminates 16x16 mosquito halos!)
-  if (dc_spread >= 448) {
+  // 3A. Compressed-Domain Intra_4x4 (modes 0=Vert, 1=Horz, 2=DC) on medium/high-contrast edge macroblocks (eliminates 16x16 mosquito halos!)
+  if (dc_spread >= 320) {
     uint8_t sub_bot[4][4][4];
     uint8_t sub_right[4][4][4];
     uint32_t cost_i4 = 0;
@@ -2056,10 +2056,10 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
     if (out_pos == 0) return 0;
   }
 
-  uint8_t max_motion_qp = ((uint32_t)MbW * MbH > 3600U) ? 29 : 28;
+  uint8_t max_motion_qp = ((uint32_t)MbW * MbH > 3600U) ? 27 : 26;
   uint8_t qp = Qp;
-  if (qp < 20) qp = 20;
-  if (qp > 31) qp = 31;
+  if (qp < 18) qp = 18;
+  if (qp > 30) qp = 30;
   uint16_t refresh_row = (uint16_t)(FrameNum % MbH);
 
   // Per-8x8-block Parseval DCT SSD threshold: 1:1 unbinned FHD pixels carry ~2.5x higher high-gain Bayer shot-noise variance than 2x2-downscaled HD
@@ -2476,19 +2476,19 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
   uint32_t skipped_total   = (uint32_t)Slices[0].SkippedMbs + Slices[1].SkippedMbs;
   uint32_t coded_total     = (total_mbs_frame > skipped_total) ? (total_mbs_frame - skipped_total) : 0U;
   bool is_fhd_frame        = (total_mbs_frame > 3600U);
-  uint32_t idr_hi          = is_fhd_frame ? 135000U : 85000U;
-  uint32_t idr_lo          = is_fhd_frame ?  45000U : 28000U;
-  uint32_t p_budget_hi     = 4500U + coded_total * (is_fhd_frame ? 15U : 19U);
-  uint32_t p_hard_cap      = is_fhd_frame ? 155000U : 105000U;
-  uint32_t p_budget_lo     = 2000U + coded_total * (is_fhd_frame ?  8U : 10U);
+  uint32_t idr_hi          = is_fhd_frame ? 175000U : 115000U;
+  uint32_t idr_lo          = is_fhd_frame ?  55000U :  35000U;
+  uint32_t p_budget_hi     = 5500U + coded_total * (is_fhd_frame ? 19U : 24U);
+  uint32_t p_hard_cap      = is_fhd_frame ? 195000U : 135000U;
+  uint32_t p_budget_lo     = 2600U + coded_total * (is_fhd_frame ? 10U : 13U);
 
   if (is_idr) {
     IdrPicId++;
     if (out_pos > idr_hi && Qp < max_motion_qp) Qp += 1;
-    else if (out_pos < idr_lo && Qp > 20) Qp -= 1;
+    else if (out_pos < idr_lo && Qp > 18) Qp -= 1;
   } else {
-    uint8_t min_p_qp = is_fhd_frame ? 21 : 20;
-    if (out_pos > p_hard_cap && Qp < 31) Qp += 2;
+    uint8_t min_p_qp = is_fhd_frame ? 19 : 18;
+    if (out_pos > p_hard_cap && Qp < 30) Qp += 2;
     else if (out_pos > p_budget_hi && Qp < max_motion_qp) Qp += 1;
     else if (out_pos < p_budget_lo && Qp > min_p_qp) Qp -= 1;
     else if (Qp > max_motion_qp && out_pos < p_hard_cap) Qp -= 1;

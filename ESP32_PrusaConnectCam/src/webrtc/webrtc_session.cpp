@@ -1424,7 +1424,7 @@ void WebRtcSession::TaskLoop() {
     Active = false;
     return;
   }
-  FrameBufCap = 393216;  // 2 x 384 KB double-buffer in PSRAM for Core-1 encode + Core-0 async SRTP TX
+  FrameBufCap = 524288;  // 2 x 512 KB double-buffer in PSRAM for high-detail QP 15-19 Core-1 encode + Core-0 async SRTP TX
   FrameBuf[0] = (uint8_t *)heap_caps_malloc(FrameBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   FrameBuf[1] = (uint8_t *)heap_caps_malloc(FrameBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   FrameBufIdx = 0;
@@ -1592,7 +1592,7 @@ void WebRtcSession::TaskLoop() {
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
           bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
-          active_jq = is_fhd ? 29 : 21;
+          active_jq = is_fhd ? 17 : 12;
           // Initialize camera GDMA descriptors FIRST so contiguous internal DMA RAM is never fragmented by encoder scratch rows!
           ok = SystemCamera.StartWebRtcJpeg(tfs, active_jq) && JpegEncoder.Init(StreamW, StreamH);
         }
@@ -1650,7 +1650,7 @@ void WebRtcSession::TaskLoop() {
         } else {
           framesize_t tfs = SystemCamera.TransformFrameSizeDataType(ActiveCfgFrameSize);
           bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
-          ActiveJpegQuality = is_fhd ? 29 : 21;
+          ActiveJpegQuality = is_fhd ? 17 : 12;
           ok = SystemCamera.StartWebRtcJpeg(tfs, ActiveJpegQuality) && JpegEncoder.Init(StreamW, StreamH);
         }
         if (!ok) {
@@ -1699,6 +1699,16 @@ void WebRtcSession::TaskLoop() {
           }
         } else {
           if (fb->len >= 256) {
+            // Dynamic JFIFO safety valve: if an ultra-textured PEI print bed exceeds 110 KB (FHD) / 78 KB (HD),
+            // nudge qs up by +2 so OV3660 never hits its ~125 KB JFIFO VSYNC-drop cliff.
+            bool is_fhd_cur = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
+            size_t jfifo_soft_cap = is_fhd_cur ? 110000U : 78000U;
+            uint8_t jq_safety_max = is_fhd_cur ? 26 : 18;
+            if (fb->len > jfifo_soft_cap && ActiveJpegQuality < jq_safety_max) {
+              ActiveJpegQuality = (uint8_t)((ActiveJpegQuality + 2 <= jq_safety_max) ? (ActiveJpegQuality + 2) : jq_safety_max);
+              sensor_t *s = esp_camera_sensor_get();
+              if (s && s->set_quality) s->set_quality(s, ActiveJpegQuality);
+            }
             if (LastSnapTeeMs == 0 || (now - LastSnapTeeMs) >= 4000UL) {
               SystemCamera.UpdateWebRtcSnapshot(fb->buf, fb->len, StreamW, StreamH);
               LastSnapTeeMs = now;

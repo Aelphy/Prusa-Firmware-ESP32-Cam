@@ -157,7 +157,7 @@ static void WebRtcBenchCore1Task(void *arg) {
     camera_fb_t *fb = SystemCamera.GrabWebRtcYuvFrame();
     if (!fb) continue;
     H264PieStats st = {};
-    if (out_len + 180000 < job->out_cap) {
+    if (out_len + 240000 < job->out_cap) {
       size_t n = enc->EncodeJpegFrame(fb->buf, fb->len, job->out_buf + out_len, job->out_cap - out_len, (f == 0), &st);
       if (n > 0) {
         out_len += n;
@@ -485,10 +485,10 @@ void Server_InitWebServer_WebPages() {
     job.xclk    = request->hasParam("xclk")  ? (uint32_t)request->getParam("xclk")->value().toInt() : 20000000UL;
     job.auto_jq = !request->hasParam("jq");
     job.fs_mode = request->hasParam("fs")    ? request->getParam("fs")->value().toInt()             : 1; // 0=SD, 1=HD, 2=FHD
-    job.jq      = job.auto_jq ? ((job.fs_mode == 2) ? 29 : 21)
+    job.jq      = job.auto_jq ? ((job.fs_mode == 2) ? 17 : 12)
                               : (uint8_t)request->getParam("jq")->value().toInt();
     job.r3036   = request->hasParam("r3036") ? request->getParam("r3036")->value().toInt()          : -1;
-    job.out_cap = 786432;
+    job.out_cap = 1048576;
     job.out_buf = (uint8_t *)heap_caps_malloc(job.out_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     job.done_sem = xSemaphoreCreateBinary();
 

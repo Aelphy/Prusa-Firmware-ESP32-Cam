@@ -1837,13 +1837,13 @@ uint8_t Camera::UpdateWebRtcAdaptiveJpegQuality(bool is_fhd, uint8_t *io_cur_jq)
 
   uint8_t target_jq;
   if (gain_x16 <= 32U) {
-    target_jq = is_fhd ? 24 : 18;  // Bright LED / daylight (<= 2.0x gain): razor-sharp 8x8 JPEG DCT blocks
+    target_jq = is_fhd ? 14 : 10;  // Bright LED / daylight (<= 2.0x gain): near-lossless 8x8 JPEG DCT blocks
   } else if (gain_x16 <= 72U) {
-    target_jq = is_fhd ? 30 : 21;  // Well-lit indoor (<= 4.5x gain)
+    target_jq = is_fhd ? 16 : 11;  // Well-lit indoor (<= 4.5x gain)
   } else if (gain_x16 <= 144U) {
-    target_jq = is_fhd ? 36 : 25;  // Moderate indoor (<= 9.0x gain)
+    target_jq = is_fhd ? 18 : 13;  // Moderate indoor (<= 9.0x gain)
   } else {
-    target_jq = is_fhd ? 42 : 28;  // Dim / shadow (> 9.0x gain): suppresses unbinned warm-CMOS shot grain so FHD stays fast & clean
+    target_jq = is_fhd ? 20 : 14;  // Dim / shadow (> 9.0x gain): ~2x finer DCT detail within ~2-2.5 fps budget
   }
 
   if (io_cur_jq && *io_cur_jq != target_jq && s->set_quality) {
