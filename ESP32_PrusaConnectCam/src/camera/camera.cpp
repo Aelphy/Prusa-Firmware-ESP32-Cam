@@ -32,6 +32,9 @@ Camera::Camera(Configuration* i_conf, Logs* i_log, int8_t i_FlashPin) {
   CameraFlashPin = i_FlashPin;
   StreamOnOff = false;
   WebRtcYuvMode = false;
+  SensorStandby = false;
+  KeepAwakeUntilMs = 0;
+  FocusHoldCleared = false;
   VideoQualityTier = 2;
   memset(&WebRtcSnapFb, 0, sizeof(WebRtcSnapFb));
   WebRtcSnapBuf[0] = WebRtcSnapBuf[1] = NULL;
@@ -205,6 +208,7 @@ void Camera::InitCameraModule() {
   if (true == MegaCcmSensor) {
     MegaCcmSetup();
   }
+  SensorStandby = false;
 }
 
 /**
@@ -414,6 +418,13 @@ void Camera::ApplyCameraCfg() {
     return;
   }
 
+  bool was_standby = SensorStandby;
+  if (was_standby && OV3660_PID == sensor->id.PID && sensor->set_reg) {
+    sensor->set_reg(sensor, 0x3008, 0x40, 0x00);
+    SensorStandby = false;
+    delay(10);
+  }
+
   /* MEGA_CCM: levels are 0-based with the neutral value in the middle (brightness 4, contrast 3, saturation 3), JPEG quality only 0 - high, 1 - default, 2 - low.
      Exposure and gain are automatic in the sensor, the manual settings of the driver (aec_value, agc_gain) are not used. Other settings are not supported by the sensor */
   if (true == MegaCcmSensor) {
@@ -470,6 +481,10 @@ void Camera::ApplyCameraCfg() {
     sensor->set_reg(sensor, 0x5303, 0xFF, 0x04);
     sensor->set_reg(sensor, 0x5304, 0xFF, 0x0C);
     sensor->set_reg(sensor, 0x5305, 0xFF, 0x44);
+    if (was_standby && !WebRtcYuvMode && !StreamOnOff) {
+      sensor->set_reg(sensor, 0x3008, 0x40, 0x40);
+      SensorStandby = true;
+    }
   }
 }
 
@@ -485,6 +500,7 @@ void Camera::ReinitCameraModule() {
     return;
   }
   xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
+  WakeSensorLocked(false);
   esp_err_t err = esp_camera_deinit();
   if (err != ESP_OK) {
     log->AddEvent(LogLevel_Warning, F("Camera error deinit camera module. Error: "), String(err, HEX));
@@ -650,6 +666,8 @@ void Camera::CapturePhoto() {
 
     /* return the photo from the previous cycle, only when it is still held */
     ReturnFrameBufferToDriver();
+    FocusHoldCleared = false;
+    WakeSensorLocked(true);
 
     /* Capturing a training photo. Without this sequence, the camera will not obtain the current photo but photo from the previous cycle. */
     FrameBuffer = esp_camera_fb_get();
@@ -721,6 +739,8 @@ void Camera::CapturePhoto() {
     if (true == CameraFlashEnable) {
       SetFlashStatus(false);
     }
+    /* Put OV3660 back into <3 mW software standby between periodic snapshots so the sensor stays cool 24/7 */
+    EnterSensorStandbyLocked();
     xSemaphoreGive(frameBufferSemaphore);
 
   } else {
@@ -749,6 +769,10 @@ bool Camera::CaptureStream(camera_fb_t* i_buf) {
     return false;
   }
   if (xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY)) {
+    if (SensorStandby) {
+      ReturnFrameBufferToDriver();
+      WakeSensorLocked(true);
+    }
     int attempts = 0;
     const int maxAttempts = 5;
     do {
@@ -929,6 +953,11 @@ void Camera::SetStreamStatus(bool i_status) {
   xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
   StreamOnOff = i_status;
   ReturnFrameBufferToDriver();
+  if (true == StreamOnOff) {
+    WakeSensorLocked(true);
+  } else {
+    EnterSensorStandbyLocked();
+  }
   xSemaphoreGive(frameBufferSemaphore);
   log->AddEvent(LogLevel_Info, F("Camera video stream: "), String(StreamOnOff));
 }
@@ -1719,8 +1748,10 @@ bool Camera::StartWebRtcYuv(uint16_t width, uint16_t height) {
   xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
   CameraCaptureSuccess = false;
   ReturnFrameBufferToDriver();
+  WakeSensorLocked(false);
   esp_camera_deinit();
   FrameBufferHeld = false;
+  SensorStandby = false;
   delay(50);
 
   camera_config_t yuv_cfg = CameraConfig;
@@ -1733,6 +1764,10 @@ bool Camera::StartWebRtcYuv(uint16_t width, uint16_t height) {
   yuv_cfg.jpeg_buffer_size = 0;
 
   esp_err_t err = esp_camera_init(&yuv_cfg);
+  for (uint8_t i = 1; err != ESP_OK && i < CAMERA_INIT_ATTEMPTS; i++) {
+    delay(CAMERA_INIT_RETRY_DELAY);
+    err = esp_camera_init(&yuv_cfg);
+  }
   if (err != ESP_OK) {
     log->AddEvent(LogLevel_Error, F("WebRTC YUV422 camera init failed: "), String(err, HEX));
     InitCameraModule();
@@ -1764,8 +1799,10 @@ bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality, uint32_t xclk
   xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
   CameraCaptureSuccess = false;
   ReturnFrameBufferToDriver();
+  WakeSensorLocked(false);
   esp_camera_deinit();
   FrameBufferHeld = false;
+  SensorStandby = false;
   delay(50);
 
   camera_config_t jpg_cfg = CameraConfig;
@@ -1781,6 +1818,10 @@ bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality, uint32_t xclk
   }
 
   esp_err_t err = esp_camera_init(&jpg_cfg);
+  for (uint8_t i = 1; err != ESP_OK && i < CAMERA_INIT_ATTEMPTS; i++) {
+    delay(CAMERA_INIT_RETRY_DELAY);
+    err = esp_camera_init(&jpg_cfg);
+  }
   if (err != ESP_OK) {
     log->AddEvent(LogLevel_Error, F("WebRTC JPEG camera init failed: "), String(err, HEX));
     InitCameraModule();
@@ -1857,6 +1898,7 @@ void Camera::StopWebRtcYuv() {
   xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
   if (true == WebRtcYuvMode) {
     WebRtcYuvMode = false;
+    SensorStandby = false;
     WebRtcSnapLatestIdx = -1;
     ReinitRequest = false;
     esp_camera_deinit();
@@ -1867,6 +1909,96 @@ void Camera::StopWebRtcYuv() {
     CaptureRequest = true;
   }
   xSemaphoreGive(frameBufferSemaphore);
+}
+
+void Camera::EnterSensorStandbyLocked() {
+  if (SensorStandby || WebRtcYuvMode || StreamOnOff) return;
+  if (KeepAwakeUntilMs != 0 && (int32_t)(millis() - KeepAwakeUntilMs) < 0) return;
+  sensor_t *s = esp_camera_sensor_get();
+  if (s && s->id.PID == OV3660_PID && s->set_reg) {
+    s->set_reg(s, 0x3008, 0x40, 0x40);  // OV3660 software power-down (<3 mW, preserves all SCCB registers)
+    SensorStandby = true;
+  }
+}
+
+void Camera::WakeSensorLocked(bool settle_ae) {
+  if (!SensorStandby) return;
+  sensor_t *s = esp_camera_sensor_get();
+  if (s && s->id.PID == OV3660_PID && s->set_reg) {
+    s->set_reg(s, 0x3008, 0x40, 0x00);
+  }
+  SensorStandby = false;
+  if (settle_ae) {
+    delay(60);
+    if (!FrameBufferHeld) {
+      // With fb_count=1, cam_hal stops DMA once the single buffer fills; cycle 2 frames so BLC/AEC/AWB settle across live VSYNCs
+      for (int i = 0; i < 2; i++) {
+        camera_fb_t *stale = esp_camera_fb_get();
+        if (stale) esp_camera_fb_return(stale);
+        delay(35);
+      }
+    } else {
+      delay(120);
+    }
+  } else {
+    delay(20);
+  }
+}
+
+void Camera::CheckIdleStandby() {
+  if (SensorStandby || WebRtcYuvMode || StreamOnOff || PhotoSending || CaptureRequest || ReinitRequest) return;
+  if (KeepAwakeUntilMs != 0 && (int32_t)(millis() - KeepAwakeUntilMs) < 0) return;
+  if (FocusHoldCleared) {
+    FocusHoldCleared = false;
+    CaptureRequest = true;  // Capture 1 fresh held /saved-photo.jpg and then sleep immediately
+    return;
+  }
+  if (xSemaphoreTake(frameBufferSemaphore, pdMS_TO_TICKS(40)) == pdTRUE) {
+    EnterSensorStandbyLocked();
+    xSemaphoreGive(frameBufferSemaphore);
+  }
+}
+
+bool Camera::CaptureFocusFrame(uint8_t **o_buf, size_t *o_len, uint8_t *o_gx16) {
+  *o_buf = NULL;
+  *o_len = 0;
+  if (o_gx16) *o_gx16 = 16;
+  if (WebRtcYuvMode || StreamOnOff || PhotoSending) return false;
+  if (xSemaphoreTake(frameBufferSemaphore, pdMS_TO_TICKS(300)) != pdTRUE) return false;
+  if (WebRtcYuvMode || StreamOnOff || PhotoSending) {
+    xSemaphoreGive(frameBufferSemaphore);
+    return false;
+  }
+
+  KeepAwakeUntilMs = millis() + 5000UL;
+  CameraCaptureSuccess = false;
+  FocusHoldCleared = true;
+  ReturnFrameBufferToDriver();
+
+  if (SensorStandby) {
+    WakeSensorLocked(true);
+  } else {
+    camera_fb_t *stale = esp_camera_fb_get();
+    if (stale) esp_camera_fb_return(stale);
+  }
+
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (fb && fb->buf && fb->len > 128 && fb->buf[0] == 0xFF && fb->buf[1] == 0xD8) {
+    uint8_t *copy = (uint8_t *)heap_caps_malloc(fb->len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (copy) {
+      memcpy(copy, fb->buf, fb->len);
+      *o_buf = copy;
+      *o_len = fb->len;
+    }
+  }
+  if (fb) {
+    esp_camera_fb_return(fb);
+  }
+  if (o_gx16) {
+    *o_gx16 = UpdateWebRtcAdaptiveJpegQuality(false, NULL);
+  }
+  xSemaphoreGive(frameBufferSemaphore);
+  return (*o_buf != NULL);
 }
 
 void Camera::UpdateWebRtcSnapshot(const uint8_t *jpg, size_t len, uint16_t w, uint16_t h) {

@@ -52,6 +52,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 				<button class="btn" data-act="run" data-url="/action_send" data-msg="Sending snapshot...">Send snapshot</button>
 				<button class="btn" data-act="open" data-url="saved-photo.jpg">Download snapshot</button>
 				<button class="btn" data-act="open" data-url="stream.mjpg">Start stream</button>
+				<button class="btn" data-act="open" data-url="focus">Lens Focus Helper</button>
 			</div>
 		</aside>
 		<div class="main">

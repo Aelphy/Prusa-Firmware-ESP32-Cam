@@ -14,6 +14,168 @@
 #include "../certificate/Certificate.h"
 #include "../webrtc/webrtc_session.h"
 
+static const char focus_helper_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OV3660 Lens Focus Helper (MK3.9S)</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;padding:14px;background:#111318;color:#e9ecf2;font-family:system-ui,-apple-system,sans-serif}
+  .top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;background:#1b1f27;padding:12px 16px;border-radius:10px;border:1px solid #2d3340}
+  .score-box{display:flex;align-items:baseline;gap:14px}
+  .score{font-size:2.1rem;font-weight:800;font-variant-numeric:tabular-nums;color:#ff9f43}
+  .score.locked{color:#2ecc71}
+  .meta{font-size:.88rem;color:#9aa4b5;font-variant-numeric:tabular-nums}
+  .bar-wrap{width:100%;height:14px;background:#0c0e12;border-radius:7px;overflow:hidden;border:1px solid #2d3340;margin-top:8px}
+  .bar{height:100%;width:0%;background:linear-gradient(90deg,#e67e22,#f1c40f,#2ecc71);transition:width 80ms linear}
+  .btns{display:flex;flex-wrap:wrap;gap:8px}
+  button{background:#29303d;color:#fff;border:1px solid #3d4759;padding:8px 13px;border-radius:7px;font-weight:600;cursor:pointer}
+  button:hover{background:#364052}
+  button.primary{background:#fa6831;border-color:#fa6831}
+  .grid{display:grid;grid-template-columns:2fr 1fr;gap:12px;margin-top:12px}
+  @media(max-width:900px){.grid{grid-template-columns:1fr}}
+  .panel{background:#1b1f27;border:1px solid #2d3340;border-radius:10px;padding:10px}
+  .panel h3{margin:0 0 8px;font-size:.92rem;color:#aab3c2;display:flex;justify-content:space-between}
+  canvas{width:100%;height:auto;display:block;border-radius:6px;background:#000;cursor:crosshair}
+  #loupe{image-rendering:pixelated;cursor:default}
+  .tip{margin-top:10px;font-size:.84rem;color:#9aa4b5;line-height:1.45}
+</style></head><body>
+<div class="top">
+  <div>
+    <div class="score-box">
+      <span id="score" class="score">--</span>
+      <span id="pct" class="meta">Peak: -- (0%)</span>
+      <span id="badge" class="meta">Waiting for frame...</span>
+    </div>
+    <div class="meta" id="hw">Gain: -- | MCU Temp: -- | FPS: --</div>
+  </div>
+  <div class="btns">
+    <button class="primary" id="btnReset">Reset Peak</button>
+    <button id="btnPeak">Peaking: ON</button>
+    <button id="btnLed">Toggle LED</button>
+    <button id="btnPause">Pause</button>
+  </div>
+  <div class="bar-wrap"><div class="bar" id="bar"></div></div>
+</div>
+<div class="grid">
+  <div class="panel">
+    <h3><span>Full Frame (tap/click nozzle to move target box)</span><span id="res">--</span></h3>
+    <canvas id="full" width="960" height="540"></canvas>
+  </div>
+  <div class="panel">
+    <h3><span>3x Pixel-Exact Target Loupe</span><span>20-30 cm nozzle target</span></h3>
+    <canvas id="loupe" width="320" height="240"></canvas>
+    <div class="tip">
+      <b>MK3.9S Focus Steps:</b><br>
+      1. Place camera <b>20-28 cm</b> from the nozzle/PEI sheet &amp; tap the nozzle on the left image.<br>
+      2. Click <b>Reset Peak</b>, then twist the OV3660 M7 lens barrel counter-clockwise slowly (break any tiny factory glue dab gently first).<br>
+      3. Stop where the score hits <b>97-100% PEAK</b> and green focus-peaking lines lock onto the nozzle &amp; belt teeth.<br>
+      4. Close this tab when done &mdash; OV3660 automatically returns to <b>&lt;3 mW cool standby</b> after 5 s.
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  const full = document.getElementById('full'), fctx = full.getContext('2d', {willReadFrequently:true});
+  const loupe = document.getElementById('loupe'), lctx = loupe.getContext('2d', {willReadFrequently:true});
+  lctx.imageSmoothingEnabled = false;
+  const work = document.createElement('canvas'); work.width = 240; work.height = 180;
+  const wctx = work.getContext('2d', {willReadFrequently:true});
+  let rx = 0.5, ry = 0.5, peak = 0.01, ema = 0, peaking = true, paused = false, lastT = performance.now();
+
+  full.addEventListener('click', (e) => {
+    const r = full.getBoundingClientRect();
+    rx = Math.min(0.88, Math.max(0.12, (e.clientX - r.left) / r.width));
+    ry = Math.min(0.88, Math.max(0.12, (e.clientY - r.top) / r.height));
+    peak = 0.01; ema = 0;
+  });
+  document.getElementById('btnReset').onclick = () => { peak = Math.max(0.01, ema); };
+  document.getElementById('btnPeak').onclick = (e) => { peaking = !peaking; e.target.textContent = 'Peaking: ' + (peaking ? 'ON' : 'OFF'); };
+  document.getElementById('btnLed').onclick = () => { fetch('/action_led', {cache:'no-store'}); };
+  document.getElementById('btnPause').onclick = (e) => { paused = !paused; e.target.textContent = paused ? 'Resume' : 'Pause'; if (!paused) tick(); };
+
+  async function tick() {
+    if (paused) return;
+    try {
+      const resp = await fetch('/focus_frame.jpg?t=' + Date.now(), {cache:'no-store'});
+      if (!resp.ok) {
+        document.getElementById('badge').textContent = await resp.text();
+        setTimeout(tick, 900);
+        return;
+      }
+      const meta = resp.headers.get('X-Cam-Meta') || '';
+      const blob = await resp.blob();
+      const bmp = await createImageBitmap(blob);
+      const iw = bmp.width, ih = bmp.height;
+      if (full.width !== iw || full.height !== ih) { full.width = iw; full.height = ih; }
+      document.getElementById('res').textContent = iw + 'x' + ih;
+
+      fctx.drawImage(bmp, 0, 0);
+      const rw = Math.min(iw, Math.max(160, Math.round(iw * 0.22)));
+      const rh = Math.round(rw * 0.75);
+      const sx = Math.min(iw - rw, Math.max(0, Math.round(rx * iw - rw / 2)));
+      const sy = Math.min(ih - rh, Math.max(0, Math.round(ry * ih - rh / 2)));
+
+      wctx.drawImage(bmp, sx, sy, rw, rh, 0, 0, 240, 180);
+      lctx.imageSmoothingEnabled = false;
+      lctx.drawImage(bmp, sx, sy, rw, rh, 0, 0, loupe.width, loupe.height);
+      bmp.close();
+
+      const img = wctx.getImageData(0, 0, 240, 180);
+      const d = img.data;
+      const lum = new Float32Array(240 * 180);
+      let lsum = 0;
+      for (let i = 0, p = 0; i < lum.length; i++, p += 4) {
+        const y = 0.299 * d[p] + 0.587 * d[p+1] + 0.114 * d[p+2];
+        lum[i] = y; lsum += y;
+      }
+      const lmean = Math.max(18, lsum / lum.length);
+      let gsum = 0, cnt = 0;
+      const peakImg = peaking ? lctx.getImageData(0, 0, loupe.width, loupe.height) : null;
+      const pd = peakImg ? peakImg.data : null;
+      for (let y = 1; y < 179; y++) {
+        for (let x = 1; x < 239; x++) {
+          const i = y * 240 + x;
+          const gx = -lum[i-241] + lum[i-239] - 2*lum[i-1] + 2*lum[i+1] - lum[i+239] + lum[i+241];
+          const gy = -lum[i-241] - 2*lum[i-240] - lum[i-239] + lum[i+239] + 2*lum[i+240] + lum[i+241];
+          const mag = Math.sqrt(gx*gx + gy*gy);
+          if (mag > 26) { gsum += mag * mag; cnt++; }
+          if (pd && mag > 95) {
+            const lx = Math.min(loupe.width - 1, Math.round(x * loupe.width / 240));
+            const ly = Math.min(loupe.height - 1, Math.round(y * loupe.height / 180));
+            const pi = (ly * loupe.width + lx) * 4;
+            pd[pi] = 0; pd[pi+1] = 255; pd[pi+2] = 110;
+          }
+        }
+      }
+      if (peakImg) lctx.putImageData(peakImg, 0, 0);
+
+      fctx.strokeStyle = '#2ecc71'; fctx.lineWidth = Math.max(2, iw / 480);
+      fctx.strokeRect(sx, sy, rw, rh);
+
+      const rawScore = (gsum / (240 * 180)) / (lmean * 0.12);
+      ema = ema === 0 ? rawScore : (0.65 * rawScore + 0.35 * ema);
+      if (ema > peak) peak = ema;
+      const ratio = Math.min(100, Math.round((ema / peak) * 100));
+      const locked = ratio >= 96 && ema > 5;
+
+      const scEl = document.getElementById('score');
+      scEl.textContent = ema.toFixed(1);
+      scEl.className = locked ? 'score locked' : 'score';
+      document.getElementById('pct').textContent = 'Peak: ' + peak.toFixed(1) + ' (' + ratio + '%)';
+      document.getElementById('badge').textContent = locked ? 'PEAK FOCUS LOCKED' : 'Adjust lens slowly...';
+      document.getElementById('bar').style.width = ratio + '%';
+
+      const now = performance.now(), fps = 1000 / Math.max(1, now - lastT); lastT = now;
+      document.getElementById('hw').textContent = meta.replace(/;/g, ' | ') + ' | ' + fps.toFixed(1) + ' fps';
+    } catch (e) {}
+    if (!paused) setTimeout(tick, 40);
+  }
+  tick();
+})();
+</script></body></html>
+)rawliteral";
+
 struct WebRtcBenchJob {
   uint32_t          xclk;
   bool              auto_jq;
@@ -471,6 +633,45 @@ void Server_InitWebServer_WebPages() {
     if (Server_CheckBasicAuth(request) == false)
       return;
     request->send(200, "text/plain", SystemWebRtc.GetDiagLog());
+  });
+
+  /* route for interactive MK3.9S OV3660 Lens Focus Helper (3x nozzle loupe + focus peaking + Tenengrad peak meter) */
+  server.on("/focus", HTTP_GET, [](AsyncWebServerRequest* request) {
+    if (Server_CheckBasicAuth(request) == false)
+      return;
+    AsyncWebServerResponse *resp = request->beginResponse(200, "text/html", (const uint8_t *)focus_helper_html, strlen_P(focus_helper_html));
+    resp->addHeader("Cache-Control", "no-store");
+    request->send(resp);
+  });
+
+  /* route for live single-frame capture used by /focus (auto-wakes OV3660 and returns to <3 mW standby 5s after closing /focus) */
+  server.on("/focus_frame.jpg", HTTP_GET, [](AsyncWebServerRequest* request) {
+    if (Server_CheckBasicAuth(request) == false)
+      return;
+    if (SystemWebRtc.IsActive()) {
+      request->send(409, "text/plain", "Pause Prusa App WebRTC stream while focusing");
+      return;
+    }
+    uint8_t *jpg = NULL;
+    size_t jpg_len = 0;
+    uint8_t gx16 = 16;
+    if (!SystemCamera.CaptureFocusFrame(&jpg, &jpg_len, &gx16)) {
+      request->send(503, "text/plain", "Camera busy uploading snapshot, retrying...");
+      return;
+    }
+    char meta[64];
+    snprintf(meta, sizeof(meta), "Gain: %.1fx;MCU: %.1f C", gx16 / 16.0f, McuTemperature.TemperatureCelsius);
+    std::shared_ptr<uint8_t> holder(jpg, heap_caps_free);
+    AsyncWebServerResponse *resp = request->beginResponse("image/jpeg", jpg_len,
+      [holder, jpg_len](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+        if (index >= jpg_len) return 0;
+        size_t n = min(maxLen, jpg_len - index);
+        memcpy(buffer, holder.get() + index, n);
+        return n;
+      });
+    resp->addHeader("Cache-Control", "no-store");
+    resp->addHeader("X-Cam-Meta", meta);
+    request->send(resp);
   });
 
   /* route to benchmark live OV3660 XCLK / PLL + Dual-Core JPEG-DCT->H.264 quality & FPS on Core 1 + Core 0 when idle */
@@ -1472,6 +1673,7 @@ char *Server_GetJsonData() {
   doc_json["photoquality"] = String(73 - SystemCamera.GetPhotoQuality());
   doc_json["framesize"] = String(SystemCamera.GetFrameSize());
   doc_json["videoquality"] = String(SystemCamera.GetVideoQualityTier());
+  doc_json["sensor_standby"] = SystemCamera.IsSensorStandby() ? "true" : "false";
   doc_json["framesizes"] = SystemCamera.GetFrameSizeSupported();
   doc_json["cam_full_cfg"] = Server_TranslateBoolToString(SystemCamera.GetFullCfgSupported());
   doc_json["brightness"] = String(SystemCamera.GetBrightness());

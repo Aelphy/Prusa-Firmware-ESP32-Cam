@@ -80,6 +80,9 @@ private:
   bool StreamOnOff;                         ///< stream on/off
   bool StreamSendingPhoto;                  ///< sending photo to Prusa Connect during stream
   volatile bool WebRtcYuvMode;              ///< true while WebRTC owns the sensor in YUV422/JPEG-DCT mode
+  volatile bool SensorStandby;              ///< true when OV3660 0x3008[6] software standby (<3 mW) is active while idle
+  volatile uint32_t KeepAwakeUntilMs;       ///< millis() deadline keeping sensor awake (e.g. during live /focus helper)
+  bool FocusHoldCleared;                    ///< true when /focus_frame.jpg released held photo; triggers 1 fresh capture on sleep
   static constexpr size_t WEBRTC_SNAP_BUF_CAP = 196608;
   camera_fb_t WebRtcSnapFb;                 ///< synthetic fb wrapper for zero-glitch snapshots teed from WebRTC JPEG stream
   uint8_t *WebRtcSnapBuf[2];                ///< double-buffered PSRAM JPEG snapshot tee (never overwritten while pinned by upload)
@@ -101,6 +104,8 @@ private:
 
   void InitCameraModule();
   void ReturnFrameBufferToDriver();
+  void EnterSensorStandbyLocked();
+  void WakeSensorLocked(bool settle_ae);
   void MegaCcmSetup();
 
 public:
@@ -127,6 +132,9 @@ public:
   camera_fb_t *GrabWebRtcYuvFrame();
   void ReturnWebRtcYuvFrame(camera_fb_t *fb);
   void UpdateWebRtcSnapshot(const uint8_t *jpg, size_t len, uint16_t w, uint16_t h);
+  bool IsSensorStandby() const { return SensorStandby; }
+  void CheckIdleStandby();
+  bool CaptureFocusFrame(uint8_t **o_buf, size_t *o_len, uint8_t *o_gx16);
   void SetVideoQualityTier(uint8_t tier);
   uint8_t GetVideoQualityTier();
   uint8_t GetWebRtcFrameSize(uint8_t override_tier = 0);

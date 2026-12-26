@@ -642,6 +642,7 @@ void System_TaskCaptureAndSendPhoto(void *pvParameters) {
     /* reinit camera module after the change of the frame size or the photo quality, and the photo requested from the web. Here, not during sending and saving the photo */
     SystemCamera.ProcessReinitRequest();
     SystemCamera.ProcessCaptureRequest();
+    SystemCamera.CheckIdleStandby();
 
     if (Connect.CheckSendingIntervalExpired()) {
       Connect.SetSendingIntervalCounter(0);
