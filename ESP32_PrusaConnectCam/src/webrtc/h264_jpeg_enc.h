@@ -127,6 +127,7 @@ public:
   void WorkerLoop();
   bool IsAllInternalSram() const { return AllSram; }
   void SetSensorGainX16(uint8_t gain_x16) { SensorGainX16 = gain_x16 ? gain_x16 : 16; }
+  uint16_t GetLastRestartInterval() const { return LastRestartInterval; }
 
 private:
   uint16_t Width;
@@ -141,6 +142,7 @@ private:
   uint32_t IdrPicId;
   uint8_t  Qp;
   uint8_t  SensorGainX16;
+  uint16_t LastRestartInterval;
   bool     Initialized;
   bool     AllSram;
 

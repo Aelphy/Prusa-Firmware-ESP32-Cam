@@ -36,7 +36,8 @@ struct PhotoExifData_t {
 class Camera {
 private:
   uint8_t PhotoQuality;      ///< photo quality
-  uint8_t FrameSize;         ///< framesize
+  uint8_t FrameSize;         ///< framesize (still JPEG snapshots & MJPEG stream)
+  uint8_t VideoQualityTier;  ///< decoupled WebRTC video tier: 1 = SD (640x480), 2 = HD (1280x720), 3 = FHD (1920x1080)
   int8_t brightness;         ///< brightness
   int8_t contrast;           ///< contrast
   int8_t saturation;         ///< saturation
@@ -78,7 +79,15 @@ private:
   String Photo;                             ///< photo in string format
   bool StreamOnOff;                         ///< stream on/off
   bool StreamSendingPhoto;                  ///< sending photo to Prusa Connect during stream
-  volatile bool WebRtcYuvMode;              ///< true while WebRTC owns the sensor in YUV422 mode
+  volatile bool WebRtcYuvMode;              ///< true while WebRTC owns the sensor in YUV422/JPEG-DCT mode
+  static constexpr size_t WEBRTC_SNAP_BUF_CAP = 196608;
+  camera_fb_t WebRtcSnapFb;                 ///< synthetic fb wrapper for zero-glitch snapshots teed from WebRTC JPEG stream
+  uint8_t *WebRtcSnapBuf[2];                ///< double-buffered PSRAM JPEG snapshot tee (never overwritten while pinned by upload)
+  size_t WebRtcSnapLen[2];
+  uint16_t WebRtcSnapW[2];
+  uint16_t WebRtcSnapH[2];
+  int8_t WebRtcSnapLatestIdx;
+  int8_t WebRtcSnapPinnedIdx;
   SemaphoreHandle_t frameBufferSemaphore;   ///< semaphore for frame buffer
   float StreamAverageFps;                   ///< stream average fps
   uint16_t StreamAverageSize;               ///< stream average size
@@ -117,6 +126,11 @@ public:
   void StopWebRtcYuv();
   camera_fb_t *GrabWebRtcYuvFrame();
   void ReturnWebRtcYuvFrame(camera_fb_t *fb);
+  void UpdateWebRtcSnapshot(const uint8_t *jpg, size_t len, uint16_t w, uint16_t h);
+  void SetVideoQualityTier(uint8_t tier);
+  uint8_t GetVideoQualityTier();
+  uint8_t GetWebRtcFrameSize(uint8_t override_tier = 0);
+  void GetFrameSizeDimensions(uint8_t fs, uint16_t *out_w, uint16_t *out_h);
 
   void StreamSetFrameSize(uint16_t);
   void StreamSetFrameFps(float);

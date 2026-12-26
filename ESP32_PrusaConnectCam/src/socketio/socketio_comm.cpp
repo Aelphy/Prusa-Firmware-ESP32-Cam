@@ -469,10 +469,13 @@ bool SocketIoComm::SendStatus() {
     SioPbSetEncodeResolutions(&msg.image.supported_resolutions.resolutions, &resolution_list);
   }
 
-  /* SD, HD, FHD (sensor without FHD: the highest resolution), other resolution = VIDEO_QUALITY_INVALID */
+  /* Decoupled WebRTC video quality tier (SD / HD / FHD), independent of still-photo resolution */
   if (true == SOCKETIO_FEATURES_SET_VIDEO_QUALITY) {
     msg.has_video = true;
-    msg.video.quality = SioFrameSizeToVideoQuality(SystemCamera.GetFrameSize(), SystemCamera.GetFrameSizeSupported());
+    uint8_t vq = SystemCamera.GetVideoQualityTier();
+    msg.video.quality = (vq == 1) ? camera_protocol_VideoQuality_VIDEO_QUALITY_SD :
+                        ((vq == 3) ? camera_protocol_VideoQuality_VIDEO_QUALITY_FHD :
+                                     camera_protocol_VideoQuality_VIDEO_QUALITY_HD);
   }
 
   /* the timelapse photo is saved with every photo sent to Prusa Connect, the interval is the same */
@@ -846,8 +849,18 @@ void SocketIoComm::HandleWebRtc(const SioPacket *i_packet, const uint8_t *i_data
     Serial.println(F("[WEBRTC] STOP received"));
     SystemWebRtc.Stop();
   } else if (msg.message_type == camera_protocol_WebRtcMsgType_WEBRTC_MSG_TYPE_REQUEST) {
-    uint32_t fps = msg.has_video_settings ? msg.video_settings.video_fps : 12;
-    uint32_t ttl = msg.has_video_settings ? msg.video_settings.ttl : 300;
+    uint32_t fps = (msg.has_video_settings && msg.video_settings.video_fps > 0) ? msg.video_settings.video_fps : 30;
+    uint32_t ttl = (msg.has_video_settings && msg.video_settings.ttl > 0)
+                     ? msg.video_settings.ttl
+                     : ((msg.has_ice_configuration && msg.ice_configuration.ttl > 0) ? msg.ice_configuration.ttl : 300);
+    uint8_t req_vq = 0;
+    bool req_vq_turn_only = false;
+    if (msg.has_video_settings &&
+        msg.video_settings.video_quality >= camera_protocol_VideoQuality_VIDEO_QUALITY_SD &&
+        msg.video_settings.video_quality <= camera_protocol_VideoQuality_VIDEO_QUALITY_FHD) {
+      req_vq = (uint8_t)msg.video_settings.video_quality;
+      req_vq_turn_only = (msg.video_settings.apply_scope == camera_protocol_WebRtcVideoApplyScope_WEBRTC_VIDEO_APPLY_SCOPE_TURN);
+    }
     if (!ice_cfg.has_stun) {
       // Always use a real STUN server as fallback (coturn.prusa3d.com runs with --no-stun)
       strncpy(ice_cfg.stun_host, "stun1.l.google.com", sizeof(ice_cfg.stun_host) - 1);
@@ -856,11 +869,12 @@ void SocketIoComm::HandleWebRtc(const SioPacket *i_packet, const uint8_t *i_data
     }
     ice_cfg.relay_only = (msg.has_ice_configuration &&
                           msg.ice_configuration.ice_transport_policy == camera_protocol_IceTransportPolicy_POLICY_RELAY);
-    Serial.printf("[WEBRTC] ICE cfg: stun=%s:%u turn=%s:%u (has_turn=%d, user_len=%u, relay_only=%d)\n",
+    Serial.printf("[WEBRTC] ICE cfg: stun=%s:%u turn=%s:%u (has_turn=%d, user_len=%u, relay_only=%d, req_vq=%u, turn_only_vq=%d)\n",
                   ice_cfg.stun_host, (unsigned)ice_cfg.stun_port,
                   ice_cfg.has_turn ? ice_cfg.turn_host : "-", (unsigned)ice_cfg.turn_port,
-                  (int)ice_cfg.has_turn, (unsigned)strlen(ice_cfg.turn_user), (int)ice_cfg.relay_only);
-    SystemWebRtc.OnRequest(req_id, fps, ttl, &ice_cfg);
+                  (int)ice_cfg.has_turn, (unsigned)strlen(ice_cfg.turn_user), (int)ice_cfg.relay_only,
+                  (unsigned)req_vq, (int)req_vq_turn_only);
+    SystemWebRtc.OnRequest(req_id, fps, ttl, &ice_cfg, req_vq, req_vq_turn_only);
   } else if (msg.message_type == camera_protocol_WebRtcMsgType_WEBRTC_MSG_TYPE_ANSWER) {
     SystemWebRtc.OnAnswer(sdp_cand);
   } else if (msg.message_type == camera_protocol_WebRtcMsgType_WEBRTC_MSG_TYPE_CANDIDATE) {
@@ -1111,12 +1125,15 @@ void SocketIoComm::HandleConfiguration(const SioPacket *i_packet, const uint8_t 
     if (true == SocketIoComm_HasPhotoQuality(&msg)) {
       SetPhotoQuality(msg.image.quality);
     }
-    /* video quality and image resolution set the same frame size, in one message they are the same (CheckConfiguration).
-       The camera without FHD sets the highest supported resolution, e.g. OV2640: FHD = 1600x1200 */
-    if ((true == SocketIoComm_HasImageResolution(&msg)) || (true == SocketIoComm_HasVideoQuality(&msg))) {
+    /* Still-photo resolution (image.width/height) and WebRTC video tier (video.quality) are decoupled
+       so selecting SD/HD video streaming never downgrades 1920x1080 Prusa Connect still snapshots! */
+    if (true == SocketIoComm_HasImageResolution(&msg)) {
       uint8_t frame_size = SIO_FRAME_SIZE_NONE;
-      SioCheckResolution(msg.video.quality, msg.image.width, msg.image.height, SystemCamera.GetFrameSizeSupported(), &frame_size);
+      SioCheckResolution(camera_protocol_VideoQuality_VIDEO_QUALITY_INVALID, msg.image.width, msg.image.height, SystemCamera.GetFrameSizeSupported(), &frame_size);
       SetResolution(frame_size);
+    }
+    if (true == SocketIoComm_HasVideoQuality(&msg)) {
+      SystemCamera.SetVideoQualityTier((uint8_t)msg.video.quality);
     }
   }
 
@@ -1212,15 +1229,19 @@ int32_t SocketIoComm::CheckConfiguration(const camera_protocol_ServerToCamera *i
     }
   }
 
-  if ((true == image_resolution) || (true == video_quality)) {
+  if (true == image_resolution) {
     uint8_t frame_size = SIO_FRAME_SIZE_NONE;
-    SioControlCheck check = SioCheckResolution(i_msg->video.quality, i_msg->image.width, i_msg->image.height, SystemCamera.GetFrameSizeSupported(), &frame_size);
-    String text = String(i_msg->image.width) + "x" + String(i_msg->image.height) + ", video quality " + String(i_msg->video.quality);
-    if (SIO_CONTROL_CONFLICT == check) {
-      SystemLog.AddEvent(LogLevel_Warning, "Socket.IO: image resolution and video quality must be the same: " + text);
-      return SOCKETIO_ACK_ERROR_CAMERA_INVALID_COMMAND;
-    } else if (SIO_CONTROL_INVALID_VALUE == check) {
-      SystemLog.AddEvent(LogLevel_Warning, "Socket.IO: invalid resolution or not supported by the sensor: " + text);
+    SioControlCheck check = SioCheckResolution(camera_protocol_VideoQuality_VIDEO_QUALITY_INVALID, i_msg->image.width, i_msg->image.height, SystemCamera.GetFrameSizeSupported(), &frame_size);
+    if (SIO_CONTROL_OK != check) {
+      SystemLog.AddEvent(LogLevel_Warning, "Socket.IO: invalid resolution or not supported by the sensor: " + String(i_msg->image.width) + "x" + String(i_msg->image.height));
+      return SOCKETIO_ACK_ERROR_CAMERA_FAILED_TO_SAVE_CONFIG;
+    }
+  }
+  if (true == video_quality) {
+    uint8_t frame_size = SIO_FRAME_SIZE_NONE;
+    SioControlCheck check = SioCheckResolution(i_msg->video.quality, 0, 0, SystemCamera.GetFrameSizeSupported(), &frame_size);
+    if (SIO_CONTROL_OK != check) {
+      SystemLog.AddEvent(LogLevel_Warning, "Socket.IO: invalid video quality: " + String(i_msg->video.quality));
       return SOCKETIO_ACK_ERROR_CAMERA_FAILED_TO_SAVE_CONFIG;
     }
   }

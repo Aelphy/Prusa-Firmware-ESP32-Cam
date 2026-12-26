@@ -106,31 +106,112 @@ static bool ParseXorAddrAttr(const uint8_t *val, uint16_t alen,
   return true;
 }
 
-static bool SendDatagramWithPacing(int sock, const uint8_t *data, size_t len, const struct sockaddr_in *dst) {
-  if (sock < 0 || !dst) return false;
+static inline void PaceAfterSend() {
   static uint8_t s_burst_cnt = 0;
+  // Smooth Wi-Fi MAC TX pacing (~90 us/pkt + brief drain every 16 pkts) prevents lwIP/Wi-Fi silent UDP drops on large motion bursts
+  if ((++s_burst_cnt & 15U) == 0U) {
+    esp_rom_delay_us(260);
+  } else {
+    esp_rom_delay_us(90);
+  }
+}
+
+static bool SendDatagramLocked(SemaphoreHandle_t sock_lock, int sock, const uint8_t *data, size_t len,
+                               const struct sockaddr_in *dst, bool pace) {
+  if (sock < 0 || !dst || !data) return false;
   for (int attempt = 0; attempt < 64; attempt++) {
+    if (sock_lock) xSemaphoreTake(sock_lock, portMAX_DELAY);
     int ret = sendto(sock, data, len, 0, (const struct sockaddr *)dst, sizeof(*dst));
+    int saved_err = (ret < 0) ? errno : 0;
+    if (sock_lock) xSemaphoreGive(sock_lock);
+
     if (ret == (int)len) {
-      // Smooth Wi-Fi MAC TX pacing (~90 us/pkt + brief drain every 16 pkts) prevents lwIP/Wi-Fi silent UDP drops on large motion bursts
-      if ((++s_burst_cnt & 15U) == 0U) {
-        esp_rom_delay_us(260);
-      } else {
-        esp_rom_delay_us(90);
-      }
+      if (pace) PaceAfterSend();
       return true;
     }
-    if (errno == ENOMEM || errno == EAGAIN || errno == EWOULDBLOCK) {
+    if (saved_err == ENOMEM || saved_err == EAGAIN || saved_err == EWOULDBLOCK) {
       if (attempt < 6) {
         esp_rom_delay_us(400);
       } else {
-        vTaskDelay(1);        // Yield so lwIP/Wi-Fi TX ring can drain large HD/FHD IDR bursts
+        vTaskDelay(1);  // Yield outside SockLock so lwIP/Wi-Fi TX ring can drain large HD/FHD IDR bursts
       }
       continue;
     }
     break;
   }
   return false;
+}
+
+static int RecvDatagramLocked(SemaphoreHandle_t sock_lock, int sock, uint8_t *buf, size_t cap, struct sockaddr_in *from) {
+  if (sock < 0 || !buf || !from) return -1;
+  socklen_t flen = sizeof(*from);
+  if (sock_lock) xSemaphoreTake(sock_lock, portMAX_DELAY);
+  int n = recvfrom(sock, buf, cap, 0, (struct sockaddr *)from, &flen);
+  if (sock_lock) xSemaphoreGive(sock_lock);
+  return n;
+}
+
+struct WebRtcDnsCacheEntry {
+  char host[64];
+  struct in_addr addr;
+  uint32_t ts_ms;
+  bool valid;
+};
+
+static WebRtcDnsCacheEntry s_dns_cache[3];
+
+static bool ResolveHostCached(const char *host, uint16_t port, struct sockaddr_in *out_sa) {
+  if (!host || !host[0] || !out_sa) return false;
+  memset(out_sa, 0, sizeof(*out_sa));
+  out_sa->sin_family = AF_INET;
+  out_sa->sin_port = htons(port);
+
+  if (inet_aton(host, &out_sa->sin_addr) != 0) {
+    return true;
+  }
+
+  uint32_t now = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    for (int i = 0; i < 3; i++) {
+      if (s_dns_cache[i].valid && (now - s_dns_cache[i].ts_ms) < 600000UL &&
+          strcmp(s_dns_cache[i].host, host) == 0) {
+        out_sa->sin_addr = s_dns_cache[i].addr;
+        return true;
+      }
+    }
+  }
+
+  struct addrinfo hints = {};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  struct addrinfo *res = NULL;
+  char port_str[8];
+  snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+  if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
+    return false;
+  }
+  memcpy(out_sa, res->ai_addr, sizeof(*out_sa));
+  freeaddrinfo(res);
+
+  int slot = 0;
+  uint32_t oldest_age = 0;
+  for (int i = 0; i < 3; i++) {
+    if (!s_dns_cache[i].valid || strcmp(s_dns_cache[i].host, host) == 0) {
+      slot = i;
+      break;
+    }
+    uint32_t age = now - s_dns_cache[i].ts_ms;
+    if (age >= oldest_age) {
+      oldest_age = age;
+      slot = i;
+    }
+  }
+  strncpy(s_dns_cache[slot].host, host, sizeof(s_dns_cache[slot].host) - 1);
+  s_dns_cache[slot].host[sizeof(s_dns_cache[slot].host) - 1] = '\0';
+  s_dns_cache[slot].addr = out_sa->sin_addr;
+  s_dns_cache[slot].ts_ms = now;
+  s_dns_cache[slot].valid = true;
+  return true;
 }
 
 static void GenRandomAlnum(char *out, size_t len) {
@@ -149,6 +230,12 @@ static void WebRtcTaskEntry(void *arg) {
   vTaskDelete(NULL);
 }
 
+static void WebRtcTxWorkerEntry(void *arg) {
+  WebRtcSession *sess = (WebRtcSession *)arg;
+  sess->TxWorkerLoop();
+  vTaskDelete(NULL);
+}
+
 WebRtcSession::WebRtcSession() {
   memset(&Identity, 0, sizeof(Identity));
   OfferCb = NULL;
@@ -157,6 +244,15 @@ WebRtcSession::WebRtcSession() {
   StopRequested = false;
   TaskHandle = NULL;
   Lock = NULL;
+  SockLock = NULL;
+  TxTaskHandle = NULL;
+  TxStartSem = NULL;
+  TxIdleSem = NULL;
+  TxWorkerExit = false;
+  TxJobBuf = NULL;
+  TxJobLen = 0;
+  TxJobTs90k = 0;
+  TxLastOk = true;
   UdpSock = -1;
   LocalPort = 0;
   ReqId[0] = '\0';
@@ -168,6 +264,12 @@ WebRtcSession::WebRtcSession() {
   TargetFps = 12;
   TtlSec = 300;
   StartMs = 0;
+  LastPeerRxMs = 0;
+  LastKeepaliveTxMs = 0;
+  LastSnapTeeMs = 0;
+  RequestedVideoTier = 0;
+  RequestedTierTurnOnly = false;
+  InitialCameraVideoTier = 2;
   memset(&IceCfg, 0, sizeof(IceCfg));
   TurnSock = -1;
   memset(&TurnServerAddr, 0, sizeof(TurnServerAddr));
@@ -197,7 +299,9 @@ WebRtcSession::WebRtcSession() {
   FrameIdx = 0;
   LastFrameMs = 0;
   LastStunCheckMs = 0;
-  FrameBuf = NULL;
+  FrameBuf[0] = NULL;
+  FrameBuf[1] = NULL;
+  FrameBufIdx = 0;
   FrameBufCap = 0;
   DiagLog = NULL;
   DiagLogLen = 0;
@@ -249,6 +353,9 @@ void WebRtcSession::Init(WebRtcSendOfferFn offer_cb, void *cb_ctx) {
   if (!Lock) {
     Lock = xSemaphoreCreateMutex();
   }
+  if (!SockLock) {
+    SockLock = xSemaphoreCreateMutex();
+  }
   if (!DiagLog) {
     DiagLog = (char *)heap_caps_malloc(WEBRTC_DIAG_LOG_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (DiagLog) DiagLog[0] = '\0';
@@ -264,6 +371,44 @@ void WebRtcSession::Init(WebRtcSendOfferFn offer_cb, void *cb_ctx) {
   }
 }
 
+void WebRtcSession::TxWorkerLoop() {
+  while (true) {
+    if (xSemaphoreTake(TxStartSem, portMAX_DELAY) != pdTRUE) continue;
+    if (TxWorkerExit) {
+      xSemaphoreGive(TxIdleSem);
+      break;
+    }
+    if (TxJobBuf && TxJobLen > 0) {
+      if (!WebRtcSrtpSendH264Frame(&Srtp, TxJobBuf, TxJobLen, TxJobTs90k, StaticSendToPeer, this)) {
+        TxLastOk = false;
+      }
+    }
+    xSemaphoreGive(TxIdleSem);
+  }
+}
+
+void WebRtcSession::WaitTxIdle() {
+  if (TxTaskHandle && TxIdleSem) {
+    xSemaphoreTake(TxIdleSem, portMAX_DELAY);
+    xSemaphoreGive(TxIdleSem);
+  }
+}
+
+uint8_t WebRtcSession::ResolveTargetFrameSize() {
+  uint8_t cur_cam_tier = SystemCamera.GetVideoQualityTier();
+  if (RequestedVideoTier >= 1 && RequestedVideoTier <= 3) {
+    if (cur_cam_tier == InitialCameraVideoTier) {
+      if (!RequestedTierTurnOnly || PeerViaTurn) {
+        return SystemCamera.GetWebRtcFrameSize(RequestedVideoTier);
+      }
+      return SystemCamera.GetWebRtcFrameSize(cur_cam_tier);
+    }
+    // User explicitly changed video quality mid-stream -> let the live choice win!
+    RequestedVideoTier = 0;
+  }
+  return SystemCamera.GetWebRtcFrameSize(cur_cam_tier);
+}
+
 bool WebRtcSession::StaticSendToPeer(const uint8_t *data, size_t len, void *ctx) {
   return ((WebRtcSession *)ctx)->SendUdpToPeer(data, len);
 }
@@ -273,7 +418,7 @@ bool WebRtcSession::SendUdpToPeer(const uint8_t *data, size_t len) {
   if (PeerViaTurn) {
     return TurnSendToAddr(&PeerAddr, data, len);
   }
-  return SendDatagramWithPacing(UdpSock, data, len, &PeerAddr);
+  return SendDatagramLocked(SockLock, UdpSock, data, len, &PeerAddr, true);
 }
 
 void WebRtcSession::ComputeTurnKey() {
@@ -303,125 +448,146 @@ size_t WebRtcSession::AppendTurnAuth(uint8_t *pkt, size_t pos) const {
   return pos;
 }
 
-bool WebRtcSession::TurnAllocate(char *srflx_fallback_ip, size_t ip_cap, uint16_t *srflx_fallback_port) {
+void WebRtcSession::GatherCandidatesParallel(bool *out_has_srflx, char *srflx_ip, size_t ip_cap, uint16_t *srflx_port,
+                                             bool *out_has_turn, char *turn_mapped_ip, size_t tm_cap, uint16_t *turn_mapped_port) {
+  if (out_has_srflx) *out_has_srflx = false;
+  if (out_has_turn) *out_has_turn = false;
+  if (srflx_ip && ip_cap > 0) srflx_ip[0] = '\0';
+  if (srflx_port) *srflx_port = 0;
+  if (turn_mapped_ip && tm_cap > 0) turn_mapped_ip[0] = '\0';
+  if (turn_mapped_port) *turn_mapped_port = 0;
+
   TurnAllocated = false;
   RelayIp[0] = '\0';
   RelayPort = 0;
-  if (!IceCfg.has_turn || !IceCfg.turn_host[0] || !IceCfg.turn_user[0]) {
-    return false;
-  }
-
-  struct addrinfo hints = {};
-  hints.ai_family = AF_INET;
-  hints.ai_socktype = SOCK_DGRAM;
-  struct addrinfo *res = NULL;
-  char port_str[8];
-  snprintf(port_str, sizeof(port_str), "%u", (unsigned)(IceCfg.turn_port ? IceCfg.turn_port : 3478));
-  if (getaddrinfo(IceCfg.turn_host, port_str, &hints, &res) != 0 || !res) {
-    Serial.printf("[WEBRTC] TURN DNS resolve failed for %s\n", IceCfg.turn_host);
-    return false;
-  }
-  memcpy(&TurnServerAddr, res->ai_addr, sizeof(TurnServerAddr));
-  freeaddrinfo(res);
-
-  TurnSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (TurnSock < 0) return false;
-  struct sockaddr_in bind_addr = {};
-  bind_addr.sin_family = AF_INET;
-  bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  bind_addr.sin_port = htons(0);
-  if (bind(TurnSock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-    close(TurnSock); TurnSock = -1;
-    return false;
-  }
-  int flags = fcntl(TurnSock, F_GETFL, 0);
-  fcntl(TurnSock, F_SETFL, flags | O_NONBLOCK);
-
-  // Step 1: Unauthenticated Allocate Request -> expect 401 Challenge with REALM + NONCE
-  uint8_t req1[32];
-  w16(req1 + 0, TURN_ALLOCATE_REQUEST);
-  w32(req1 + 4, STUN_MAGIC_COOKIE);
-  WebRtcCryptoRandom(req1 + 8, 12);
-  size_t pos1 = 20;
-  const uint8_t udp_proto[4] = { 17, 0, 0, 0 };  // IANA UDP = 17
-  pos1 = WriteStunAttr(req1, pos1, TURN_ATTR_REQ_TRANSPORT, udp_proto, 4);
-  w16(req1 + 2, (uint16_t)(pos1 - 20));
-
   TurnRealm[0] = '\0';
   TurnNonce[0] = '\0';
+
+  // 1. Prepare STUN srflx discovery on UdpSock
+  struct sockaddr_in stun_addr = {};
+  struct sockaddr_in stun_fb_addr = {};
+  bool has_stun_fb = false;
+  bool stun_done = true;
+  if (!IceCfg.relay_only && UdpSock >= 0 && IceCfg.stun_host[0]) {
+    if (ResolveHostCached(IceCfg.stun_host, IceCfg.stun_port ? IceCfg.stun_port : 3478, &stun_addr)) {
+      stun_done = false;
+      if (strcmp(IceCfg.stun_host, "stun1.l.google.com") != 0 || IceCfg.stun_port != 3478) {
+        has_stun_fb = ResolveHostCached("stun1.l.google.com", 3478, &stun_fb_addr);
+      }
+    } else if (ResolveHostCached("stun1.l.google.com", 3478, &stun_addr)) {
+      stun_done = false;
+    }
+  }
+
+  // 2. Prepare RFC 5766 TURN Allocate on TurnSock
+  bool turn_done = true;
+  if (IceCfg.has_turn && IceCfg.turn_host[0] && IceCfg.turn_user[0]) {
+    uint16_t tport = IceCfg.turn_port ? IceCfg.turn_port : 3478;
+    if (ResolveHostCached(IceCfg.turn_host, tport, &TurnServerAddr)) {
+      TurnSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+      if (TurnSock >= 0) {
+        struct sockaddr_in bind_addr = {};
+        bind_addr.sin_family = AF_INET;
+        bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        bind_addr.sin_port = htons(0);
+        if (bind(TurnSock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) == 0) {
+          int flags = fcntl(TurnSock, F_GETFL, 0);
+          fcntl(TurnSock, F_SETFL, flags | O_NONBLOCK);
+          turn_done = false;
+        } else {
+          close(TurnSock);
+          TurnSock = -1;
+        }
+      }
+    } else {
+      Serial.printf("[WEBRTC] TURN DNS resolve failed for %s\n", IceCfg.turn_host);
+    }
+  }
+
+  if (stun_done && turn_done) return;
+
+  const uint8_t udp_proto[4] = { 17, 0, 0, 0 };  // IANA UDP = 17
+  uint8_t stun_req[20];
+  w16(stun_req + 0, STUN_BINDING_REQUEST);
+  w16(stun_req + 2, 0);
+  w32(stun_req + 4, STUN_MAGIC_COOKIE);
+  WebRtcCryptoRandom(stun_req + 8, 12);
+
+  uint8_t turn_req1[32];
+  w16(turn_req1 + 0, TURN_ALLOCATE_REQUEST);
+  w32(turn_req1 + 4, STUN_MAGIC_COOKIE);
+  WebRtcCryptoRandom(turn_req1 + 8, 12);
+  size_t pos1 = WriteStunAttr(turn_req1, 20, TURN_ATTR_REQ_TRANSPORT, udp_proto, 4);
+  w16(turn_req1 + 2, (uint16_t)(pos1 - 20));
+
+  uint8_t turn_req2[512];
+  size_t pos2 = 0;
+
+  uint32_t t_start = millis();
+  uint32_t stun_tx_ms = 0;
+  int stun_tries = 0;
+
+  int turn_phase = 1;  // 1 = waiting 401 challenge, 2 = waiting authenticated 200 Allocate Response
+  uint32_t turn_tx_ms = 0;
+  int turn_tries = 0;
+  int turn_stale_rounds = 0;
+
   uint8_t resp[512];
-  bool got_challenge = false;
-  for (int try_idx = 0; try_idx < 2 && !got_challenge; try_idx++) {
-    sendto(TurnSock, req1, pos1, 0, (struct sockaddr *)&TurnServerAddr, sizeof(TurnServerAddr));
-    uint32_t t0 = millis();
-    while (millis() - t0 < 350) {
+  while ((!stun_done || !turn_done) && (millis() - t_start) < 680UL) {
+    uint32_t now = millis();
+
+    // Fire / retry STUN Binding Request
+    if (!stun_done && (stun_tries == 0 || (stun_tries == 1 && (now - stun_tx_ms) >= 180UL))) {
+      const struct sockaddr_in *dst = (stun_tries == 1 && has_stun_fb) ? &stun_fb_addr : &stun_addr;
+      SendDatagramLocked(SockLock, UdpSock, stun_req, sizeof(stun_req), dst, false);
+      stun_tx_ms = now;
+      stun_tries++;
+    }
+
+    // Fire / retry TURN Step-1 or Step-2 Allocate Request
+    if (!turn_done) {
+      if (turn_phase == 1 && (turn_tries == 0 || (turn_tries == 1 && (now - turn_tx_ms) >= 210UL))) {
+        SendDatagramLocked(SockLock, TurnSock, turn_req1, pos1, &TurnServerAddr, false);
+        turn_tx_ms = now;
+        turn_tries++;
+      } else if (turn_phase == 2 && (turn_tries == 0 || (turn_tries == 1 && (now - turn_tx_ms) >= 230UL))) {
+        SendDatagramLocked(SockLock, TurnSock, turn_req2, pos2, &TurnServerAddr, false);
+        turn_tx_ms = now;
+        turn_tries++;
+      }
+    }
+
+    // Poll STUN UdpSock
+    if (!stun_done) {
       struct sockaddr_in from;
-      socklen_t flen = sizeof(from);
-      int n = recvfrom(TurnSock, resp, sizeof(resp), 0, (struct sockaddr *)&from, &flen);
-      if (n >= 20 && memcmp(resp + 8, req1 + 8, 12) == 0) {
-        uint16_t mtype = r16(resp);
-        uint16_t mlen = r16(resp + 2);
+      int n = RecvDatagramLocked(SockLock, UdpSock, resp, sizeof(resp), &from);
+      if (n >= 20 && r16(resp) == STUN_BINDING_RESPONSE && memcmp(resp + 8, stun_req + 8, 12) == 0) {
+        uint16_t msg_len = r16(resp + 2);
         size_t off = 20;
-        while (off + 4 <= (size_t)(20 + mlen) && off + 4 <= (size_t)n) {
+        while (off + 4 <= (size_t)(20 + msg_len) && off + 4 <= (size_t)n) {
           uint16_t atype = r16(resp + off);
           uint16_t alen  = r16(resp + off + 2);
           off += 4;
           if (off + alen > (size_t)n) break;
-          if (atype == TURN_ATTR_REALM && alen < sizeof(TurnRealm)) {
-            memcpy(TurnRealm, resp + off, alen);
-            TurnRealm[alen] = '\0';
-          } else if (atype == TURN_ATTR_NONCE && alen < sizeof(TurnNonce)) {
-            memcpy(TurnNonce, resp + off, alen);
-            TurnNonce[alen] = '\0';
-          } else if (mtype == TURN_ALLOCATE_RESPONSE && atype == TURN_ATTR_XOR_RELAYED) {
-            if (ParseXorAddrAttr(resp + off, alen, NULL, RelayIp, sizeof(RelayIp), &RelayPort)) {
-              TurnAllocated = true;
-              LastTurnRefreshMs = millis();
-              return true;
-            }
+          if (atype == STUN_ATTR_XOR_MAPPED && ParseXorAddrAttr(resp + off, alen, NULL, srflx_ip, ip_cap, srflx_port)) {
+            if (out_has_srflx) *out_has_srflx = true;
+            stun_done = true;
+            break;
           }
           off += (alen + 3) & ~3;
         }
-        if (mtype == TURN_ALLOCATE_ERROR && TurnRealm[0] && TurnNonce[0]) {
-          got_challenge = true;
-          break;
-        }
       }
-      vTaskDelay(pdMS_TO_TICKS(10));
     }
-  }
 
-  if (!got_challenge) {
-    Serial.println(F("[WEBRTC] TURN Allocate 401 challenge timed out"));
-    close(TurnSock); TurnSock = -1;
-    return false;
-  }
-
-  // Step 2: Authenticated Allocate Request using MD5(username ":" realm ":" credential)
-  for (int auth_round = 0; auth_round < 2; auth_round++) {
-    ComputeTurnKey();
-    uint8_t req2[512];
-    w16(req2 + 0, TURN_ALLOCATE_REQUEST);
-    w32(req2 + 4, STUN_MAGIC_COOKIE);
-    WebRtcCryptoRandom(req2 + 8, 12);
-    size_t pos2 = 20;
-    pos2 = WriteStunAttr(req2, pos2, TURN_ATTR_REQ_TRANSPORT, udp_proto, 4);
-    uint8_t life_val[4];
-    w32(life_val, 600);
-    pos2 = WriteStunAttr(req2, pos2, TURN_ATTR_LIFETIME, life_val, 4);
-    pos2 = AppendTurnAuth(req2, pos2);
-
-    bool stale_retry = false;
-    for (int try_idx = 0; try_idx < 2 && !stale_retry; try_idx++) {
-      sendto(TurnSock, req2, pos2, 0, (struct sockaddr *)&TurnServerAddr, sizeof(TurnServerAddr));
-      uint32_t t0 = millis();
-      while (millis() - t0 < 400) {
-        struct sockaddr_in from;
-        socklen_t flen = sizeof(from);
-        int n = recvfrom(TurnSock, resp, sizeof(resp), 0, (struct sockaddr *)&from, &flen);
-        if (n >= 20 && memcmp(resp + 8, req2 + 8, 12) == 0) {
+    // Poll TURN TurnSock
+    if (!turn_done) {
+      struct sockaddr_in from;
+      int n = RecvDatagramLocked(SockLock, TurnSock, resp, sizeof(resp), &from);
+      if (n >= 20) {
+        const uint8_t *expected_tid = (turn_phase == 1) ? (turn_req1 + 8) : (turn_req2 + 8);
+        if (memcmp(resp + 8, expected_tid, 12) == 0) {
           uint16_t mtype = r16(resp);
-          uint16_t mlen = r16(resp + 2);
+          uint16_t mlen  = r16(resp + 2);
           int err_code = 0;
           size_t off = 20;
           while (off + 4 <= (size_t)(20 + mlen) && off + 4 <= (size_t)n) {
@@ -429,44 +595,73 @@ bool WebRtcSession::TurnAllocate(char *srflx_fallback_ip, size_t ip_cap, uint16_
             uint16_t alen  = r16(resp + off + 2);
             off += 4;
             if (off + alen > (size_t)n) break;
-            if (atype == TURN_ATTR_XOR_RELAYED) {
-              ParseXorAddrAttr(resp + off, alen, NULL, RelayIp, sizeof(RelayIp), &RelayPort);
-            } else if (atype == STUN_ATTR_XOR_MAPPED && srflx_fallback_ip && !srflx_fallback_ip[0]) {
-              ParseXorAddrAttr(resp + off, alen, NULL, srflx_fallback_ip, ip_cap, srflx_fallback_port);
-            } else if (atype == STUN_ATTR_ERROR_CODE && alen >= 4) {
-              err_code = (resp[off + 2] & 0x07) * 100 + resp[off + 3];
-            } else if (atype == TURN_ATTR_REALM && alen < sizeof(TurnRealm)) {
+            if (atype == TURN_ATTR_REALM && alen < sizeof(TurnRealm)) {
               memcpy(TurnRealm, resp + off, alen); TurnRealm[alen] = '\0';
             } else if (atype == TURN_ATTR_NONCE && alen < sizeof(TurnNonce)) {
               memcpy(TurnNonce, resp + off, alen); TurnNonce[alen] = '\0';
+            } else if (atype == TURN_ATTR_XOR_RELAYED) {
+              ParseXorAddrAttr(resp + off, alen, NULL, RelayIp, sizeof(RelayIp), &RelayPort);
+            } else if (atype == STUN_ATTR_XOR_MAPPED && turn_mapped_ip && !turn_mapped_ip[0]) {
+              ParseXorAddrAttr(resp + off, alen, NULL, turn_mapped_ip, tm_cap, turn_mapped_port);
+            } else if (atype == STUN_ATTR_ERROR_CODE && alen >= 4) {
+              err_code = (resp[off + 2] & 0x07) * 100 + resp[off + 3];
             }
             off += (alen + 3) & ~3;
           }
+
           if (mtype == TURN_ALLOCATE_RESPONSE && RelayIp[0] && RelayPort != 0) {
             TurnAllocated = true;
             LastTurnRefreshMs = millis();
-            LogDiag("[WEBRTC] TURN allocated relay=%s:%u via %s:%u (realm=%s)\n",
-                    RelayIp, (unsigned)RelayPort, IceCfg.turn_host, (unsigned)IceCfg.turn_port, TurnRealm);
-            return true;
-          }
-          if (mtype == TURN_ALLOCATE_ERROR) {
+            if (out_has_turn) *out_has_turn = true;
+            turn_done = true;
+            LogDiag("[WEBRTC] TURN allocated relay=%s:%u via %s:%u in %lums (realm=%s)\n",
+                    RelayIp, (unsigned)RelayPort, IceCfg.turn_host, (unsigned)IceCfg.turn_port,
+                    (unsigned long)(millis() - t_start), TurnRealm);
+          } else if (turn_phase == 1 && mtype == TURN_ALLOCATE_ERROR && TurnRealm[0] && TurnNonce[0]) {
+            // Immediately build & transmit Step-2 Authenticated Allocate in the same tick!
+            ComputeTurnKey();
+            w16(turn_req2 + 0, TURN_ALLOCATE_REQUEST);
+            w32(turn_req2 + 4, STUN_MAGIC_COOKIE);
+            WebRtcCryptoRandom(turn_req2 + 8, 12);
+            pos2 = WriteStunAttr(turn_req2, 20, TURN_ATTR_REQ_TRANSPORT, udp_proto, 4);
+            uint8_t life_val[4];
+            w32(life_val, 600);
+            pos2 = WriteStunAttr(turn_req2, pos2, TURN_ATTR_LIFETIME, life_val, 4);
+            pos2 = AppendTurnAuth(turn_req2, pos2);
+            turn_phase = 2;
+            turn_tries = 0;
+            continue;
+          } else if (turn_phase == 2 && mtype == TURN_ALLOCATE_ERROR) {
             LogDiag("[WEBRTC] TURN Allocate error code=%d\n", err_code);
-            if (err_code == 438 && auth_round == 0) {
-              stale_retry = true;
-              break;
+            if (err_code == 438 && turn_stale_rounds == 0 && TurnNonce[0]) {
+              turn_stale_rounds++;
+              ComputeTurnKey();
+              w16(turn_req2 + 0, TURN_ALLOCATE_REQUEST);
+              w32(turn_req2 + 4, STUN_MAGIC_COOKIE);
+              WebRtcCryptoRandom(turn_req2 + 8, 12);
+              pos2 = WriteStunAttr(turn_req2, 20, TURN_ATTR_REQ_TRANSPORT, udp_proto, 4);
+              uint8_t life_val[4];
+              w32(life_val, 600);
+              pos2 = WriteStunAttr(turn_req2, pos2, TURN_ATTR_LIFETIME, life_val, 4);
+              pos2 = AppendTurnAuth(turn_req2, pos2);
+              turn_tries = 0;
+              continue;
             }
-            close(TurnSock); TurnSock = -1;
-            return false;
+            turn_done = true;
           }
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
       }
     }
-    if (!stale_retry) break;
+
+    if (!stun_done || !turn_done) {
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
   }
 
-  close(TurnSock); TurnSock = -1;
-  return false;
+  if (!TurnAllocated && TurnSock >= 0) {
+    close(TurnSock);
+    TurnSock = -1;
+  }
 }
 
 bool WebRtcSession::TurnSendChannelBind(int cand_idx) {
@@ -491,7 +686,7 @@ bool WebRtcSession::TurnSendChannelBind(int cand_idx) {
   pos = WriteXorAddrAttr(pkt, pos, TURN_ATTR_XOR_PEER_ADDR, &RemoteCands[cand_idx].addr);
   pos = AppendTurnAuth(pkt, pos);
 
-  return sendto(TurnSock, pkt, pos, 0, (struct sockaddr *)&TurnServerAddr, sizeof(TurnServerAddr)) == (int)pos;
+  return SendDatagramLocked(SockLock, TurnSock, pkt, pos, &TurnServerAddr, false);
 }
 
 bool WebRtcSession::TurnSendRefresh(uint32_t lifetime_sec) {
@@ -505,32 +700,52 @@ bool WebRtcSession::TurnSendRefresh(uint32_t lifetime_sec) {
   w32(life_val, lifetime_sec);
   pos = WriteStunAttr(pkt, pos, TURN_ATTR_LIFETIME, life_val, 4);
   pos = AppendTurnAuth(pkt, pos);
-  return sendto(TurnSock, pkt, pos, 0, (struct sockaddr *)&TurnServerAddr, sizeof(TurnServerAddr)) == (int)pos;
+  return SendDatagramLocked(SockLock, TurnSock, pkt, pos, &TurnServerAddr, false);
 }
 
 bool WebRtcSession::TurnSendToAddr(const struct sockaddr_in *dst, const uint8_t *data, size_t len) {
   if (!TurnAllocated || TurnSock < 0 || !TurnTxBuf || !dst || !data) return false;
 
   int cidx = FindRemoteCandidate(dst);
-  if (cidx >= 0 && RemoteCands[cidx].turn_chan_bound && (4 + len <= TURN_TX_BUF_CAP)) {
-    // Fast 4-byte RFC 5766 ChannelData framing
-    w16(TurnTxBuf + 0, RemoteCands[cidx].turn_chan);
-    w16(TurnTxBuf + 2, (uint16_t)len);
-    memcpy(TurnTxBuf + 4, data, len);
-    return SendDatagramWithPacing(TurnSock, TurnTxBuf, 4 + len, &TurnServerAddr);
-  }
-
-  // Fallback: RFC 5766 Send Indication (0x0016) before ChannelBind ACK arrives
+  bool use_chan = (cidx >= 0 && RemoteCands[cidx].turn_chan_bound && (4 + len <= TURN_TX_BUF_CAP));
+  uint16_t chan_num = use_chan ? RemoteCands[cidx].turn_chan : 0;
   size_t padded_len = (len + 3) & ~3;
-  if (20 + 12 + 4 + padded_len > TURN_TX_BUF_CAP) return false;
-  w16(TurnTxBuf + 0, TURN_SEND_INDICATION);
-  w32(TurnTxBuf + 4, STUN_MAGIC_COOKIE);
-  WebRtcCryptoRandom(TurnTxBuf + 8, 12);
-  size_t pos = 20;
-  pos = WriteXorAddrAttr(TurnTxBuf, pos, TURN_ATTR_XOR_PEER_ADDR, dst);
-  pos = WriteStunAttr(TurnTxBuf, pos, TURN_ATTR_DATA, data, (uint16_t)len);
-  w16(TurnTxBuf + 2, (uint16_t)(pos - 20));
-  return SendDatagramWithPacing(TurnSock, TurnTxBuf, pos, &TurnServerAddr);
+  if (!use_chan && (20 + 12 + 4 + padded_len > TURN_TX_BUF_CAP)) return false;
+
+  for (int attempt = 0; attempt < 64; attempt++) {
+    if (SockLock) xSemaphoreTake(SockLock, portMAX_DELAY);
+    size_t tx_len = 0;
+    if (use_chan) {
+      w16(TurnTxBuf + 0, chan_num);
+      w16(TurnTxBuf + 2, (uint16_t)len);
+      memcpy(TurnTxBuf + 4, data, len);
+      tx_len = 4 + len;
+    } else {
+      w16(TurnTxBuf + 0, TURN_SEND_INDICATION);
+      w32(TurnTxBuf + 4, STUN_MAGIC_COOKIE);
+      WebRtcCryptoRandom(TurnTxBuf + 8, 12);
+      size_t pos = 20;
+      pos = WriteXorAddrAttr(TurnTxBuf, pos, TURN_ATTR_XOR_PEER_ADDR, dst);
+      pos = WriteStunAttr(TurnTxBuf, pos, TURN_ATTR_DATA, data, (uint16_t)len);
+      w16(TurnTxBuf + 2, (uint16_t)(pos - 20));
+      tx_len = pos;
+    }
+    int ret = sendto(TurnSock, TurnTxBuf, tx_len, 0, (const struct sockaddr *)&TurnServerAddr, sizeof(TurnServerAddr));
+    int saved_err = (ret < 0) ? errno : 0;
+    if (SockLock) xSemaphoreGive(SockLock);
+
+    if (ret == (int)tx_len) {
+      PaceAfterSend();
+      return true;
+    }
+    if (saved_err == ENOMEM || saved_err == EAGAIN || saved_err == EWOULDBLOCK) {
+      if (attempt < 6) esp_rom_delay_us(400);
+      else vTaskDelay(1);
+      continue;
+    }
+    break;
+  }
+  return false;
 }
 
 void WebRtcSession::HandleTurnPacket(const uint8_t *pkt, size_t len) {
@@ -645,63 +860,6 @@ void WebRtcSession::HandleTurnPacket(const uint8_t *pkt, size_t len) {
       }
     }
   }
-}
-
-bool WebRtcSession::DiscoverSrflx(const char *stun_host, uint16_t stun_port,
-                                  char *out_ip, size_t ip_cap, uint16_t *out_port) {
-  if (!stun_host || !stun_host[0] || UdpSock < 0) return false;
-
-  struct addrinfo hints = {};
-  hints.ai_family = AF_INET;
-  hints.ai_socktype = SOCK_DGRAM;
-  struct addrinfo *res = NULL;
-  char port_str[8];
-  snprintf(port_str, sizeof(port_str), "%u", (unsigned)stun_port);
-  if (getaddrinfo(stun_host, port_str, &hints, &res) != 0 || !res) {
-    return false;
-  }
-  struct sockaddr_in stun_addr;
-  memcpy(&stun_addr, res->ai_addr, sizeof(stun_addr));
-  freeaddrinfo(res);
-
-  uint8_t req[20];
-  w16(req + 0, STUN_BINDING_REQUEST);
-  w16(req + 2, 0);
-  w32(req + 4, STUN_MAGIC_COOKIE);
-  WebRtcCryptoRandom(req + 8, 12);
-
-  uint8_t resp[256];
-  for (int try_idx = 0; try_idx < 2; try_idx++) {
-    sendto(UdpSock, req, sizeof(req), 0, (struct sockaddr *)&stun_addr, sizeof(stun_addr));
-    uint32_t t0 = millis();
-    while (millis() - t0 < 220) {
-      struct sockaddr_in from;
-      socklen_t flen = sizeof(from);
-      int n = recvfrom(UdpSock, resp, sizeof(resp), 0, (struct sockaddr *)&from, &flen);
-      if (n >= 20 && r16(resp) == STUN_BINDING_RESPONSE && memcmp(resp + 8, req + 8, 12) == 0) {
-        uint16_t msg_len = r16(resp + 2);
-        size_t off = 20;
-        while (off + 4 <= (size_t)(20 + msg_len) && off + 4 <= (size_t)n) {
-          uint16_t atype = r16(resp + off);
-          uint16_t alen  = r16(resp + off + 2);
-          off += 4;
-          if (off + alen > (size_t)n) break;
-          if (atype == STUN_ATTR_XOR_MAPPED && alen >= 8 && resp[off + 1] == 0x01) {
-            uint16_t xport = r16(resp + off + 2) ^ (uint16_t)(STUN_MAGIC_COOKIE >> 16);
-            uint32_t xip   = r32(resp + off + 4) ^ STUN_MAGIC_COOKIE;
-            snprintf(out_ip, ip_cap, "%u.%u.%u.%u",
-                     (unsigned)((xip >> 24) & 0xFF), (unsigned)((xip >> 16) & 0xFF),
-                     (unsigned)((xip >> 8) & 0xFF),  (unsigned)(xip & 0xFF));
-            *out_port = xport;
-            return true;
-          }
-          off += (alen + 3) & ~3;
-        }
-      }
-      vTaskDelay(pdMS_TO_TICKS(10));
-    }
-  }
-  return false;
 }
 
 int WebRtcSession::EnsureRemoteCandidateUnlocked(const struct sockaddr_in *from, bool is_host, bool is_relay, uint32_t prio) {
@@ -844,7 +1002,7 @@ void WebRtcSession::SendStunBindingRequest(const struct sockaddr_in *dst, bool u
   if (via_turn) {
     TurnSendToAddr(dst, pkt, pos);
   } else {
-    sendto(UdpSock, pkt, pos, 0, (const struct sockaddr *)dst, sizeof(*dst));
+    SendDatagramLocked(SockLock, UdpSock, pkt, pos, dst, false);
   }
 }
 
@@ -852,6 +1010,7 @@ void WebRtcSession::HandleStunPacket(const uint8_t *pkt, size_t len, const struc
   if (len < 20 || !from) return;
   uint16_t mtype = r16(pkt);
   if (mtype == STUN_BINDING_REQUEST) {
+    LastPeerRxMs = millis();
     // Check whether remote peer explicitly included USE-CANDIDATE
     bool peer_use_cand = false;
     uint16_t mlen = r16(pkt + 2);
@@ -893,7 +1052,7 @@ void WebRtcSession::HandleStunPacket(const uint8_t *pkt, size_t len, const struc
     if (via_turn) {
       TurnSendToAddr(from, resp, pos);
     } else {
-      sendto(UdpSock, resp, pos, 0, (const struct sockaddr *)from, sizeof(*from));
+      SendDatagramLocked(SockLock, UdpSock, resp, pos, from, false);
     }
 
     // Register peer-reflexive candidate if new
@@ -954,6 +1113,7 @@ void WebRtcSession::HandleStunPacket(const uint8_t *pkt, size_t len, const struc
     if (cidx < 0) {
       return;
     }
+    LastPeerRxMs = millis();
     char ip_buf[20];
     uint32_t ip = ntohl(from->sin_addr.s_addr);
     snprintf(ip_buf, sizeof(ip_buf), "%u.%u.%u.%u",
@@ -998,6 +1158,7 @@ void WebRtcSession::OnPeerPayload(const uint8_t *pkt, size_t len, const struct s
   } else if (b0 >= 20 && b0 <= 63) {
     // DTLS packet: latch PeerAddr + path (direct vs TURN) to whichever transport the peer chose for DTLS!
     if (via_turn || !IceCfg.relay_only) {
+      LastPeerRxMs = millis();
       PeerAddr = *from;
       PeerViaTurn = via_turn;
       HasPeerAddr = true;
@@ -1005,17 +1166,25 @@ void WebRtcSession::OnPeerPayload(const uint8_t *pkt, size_t len, const struct s
       WebRtcDtlsOnPacket(&Dtls, pkt, len);
     }
   } else if (b0 >= 128 && b0 <= 191 && len >= 8) {
-    // RTCP/SRTCP: check for PLI (PT=206, FMT=1) or FIR (PT=206, FMT=4) -> force immediate IDR
-    uint8_t pt = pkt[1];
-    uint8_t fmt = b0 & 0x1F;
-    if (pt == 206 && (fmt == 1 || fmt == 4)) {
-      ForceIdr = true;
+    // RFC 3711 Compound SRTCP: verify HMAC-SHA1-80, decrypt AES-128-CTR sub-packets, serve RFC 4585 NACKs, and trigger IDR on PLI/FIR!
+    bool need_idr = false;
+    uint16_t nack_resent = 0;
+    if (WebRtcSrtpHandleSrtcp(&Srtp, pkt, len, StaticSendToPeer, this, &need_idr, &nack_resent)) {
+      LastPeerRxMs = millis();
+      if (need_idr) {
+        ForceIdr = true;
+      }
+      if (nack_resent > 0 || need_idr) {
+        Serial.printf("[WEBRTC] SRTCP feedback: nack_resent=%u, force_idr=%d\n",
+                      (unsigned)nack_resent, (int)need_idr);
+      }
     }
   }
 }
 
 void WebRtcSession::OnRequest(const char *req_id, uint32_t fps, uint32_t ttl_sec,
-                              const WebRtcIceConfig *ice_cfg) {
+                              const WebRtcIceConfig *ice_cfg, uint8_t req_video_tier,
+                              bool req_tier_turn_only) {
   (void)fps;
   if (!Identity.initialized) {
     Init(OfferCb, OfferCbCtx);
@@ -1036,6 +1205,9 @@ void WebRtcSession::OnRequest(const char *req_id, uint32_t fps, uint32_t ttl_sec
   // Uncap beyond Prusa App's conservative 12 fps hint: target up to 30 fps on ESP32-S3 dual-core PIE
   TargetFps = 30;
   TtlSec = (ttl_sec >= 10 && ttl_sec <= 3600) ? ttl_sec : 300;
+  RequestedVideoTier = (req_video_tier >= 1 && req_video_tier <= 3) ? req_video_tier : 0;
+  RequestedTierTurnOnly = req_tier_turn_only;
+  InitialCameraVideoTier = SystemCamera.GetVideoQualityTier();
   memset(&IceCfg, 0, sizeof(IceCfg));
   if (ice_cfg) {
     IceCfg = *ice_cfg;
@@ -1062,18 +1234,22 @@ void WebRtcSession::OnRequest(const char *req_id, uint32_t fps, uint32_t ttl_sec
   FrameIdx = 0;
   LastFrameMs = 0;
   LastStunCheckMs = 0;
+  LastSnapTeeMs = 0;
   uint8_t ssrc_rnd[4];
   WebRtcCryptoRandom(ssrc_rnd, 4);
   Ssrc = r32(ssrc_rnd) | 0x01000000UL;
   StopRequested = false;
   Active = true;
   StartMs = millis();
+  LastPeerRxMs = StartMs;
+  LastKeepaliveTxMs = StartMs;
   DiagLogLen = 0;
   if (DiagLog) DiagLog[0] = '\0';
-  LogDiag("[WEBRTC] OnRequest id=%s stun=%s:%u turn=%s:%u has_turn=%d user_len=%u relay_only=%d\n",
+  LogDiag("[WEBRTC] OnRequest id=%s stun=%s:%u turn=%s:%u has_turn=%d user_len=%u relay_only=%d vq=%u/%u\n",
           ReqId, IceCfg.stun_host, (unsigned)IceCfg.stun_port,
           IceCfg.has_turn ? IceCfg.turn_host : "-", (unsigned)IceCfg.turn_port,
-          (int)IceCfg.has_turn, (unsigned)strlen(IceCfg.turn_user), (int)IceCfg.relay_only);
+          (int)IceCfg.has_turn, (unsigned)strlen(IceCfg.turn_user), (int)IceCfg.relay_only,
+          (unsigned)RequestedVideoTier, (unsigned)InitialCameraVideoTier);
   xSemaphoreGive(Lock);
 
   xTaskCreatePinnedToCore(WebRtcTaskEntry, "WebRtcTask", 10240, this, 2, &TaskHandle, 1);
@@ -1151,19 +1327,15 @@ void WebRtcSession::TaskLoop() {
   int flags = fcntl(UdpSock, F_GETFL, 0);
   fcntl(UdpSock, F_SETFL, flags | O_NONBLOCK);
 
-  // Discover srflx candidate via STUN + allocate cloud relay candidate via RFC 5766 TURN-UDP
+  // Concurrently discover STUN srflx + allocate RFC 5766 TURN-UDP relay with 10-min DNS cache
   char srflx_ip[24] = {0};
   uint16_t srflx_port = 0;
   bool has_srflx = false;
-  if (!IceCfg.relay_only) {
-    has_srflx = DiscoverSrflx(IceCfg.stun_host, IceCfg.stun_port, srflx_ip, sizeof(srflx_ip), &srflx_port);
-    if (!has_srflx && (strcmp(IceCfg.stun_host, "stun1.l.google.com") != 0 || IceCfg.stun_port != 3478)) {
-      has_srflx = DiscoverSrflx("stun1.l.google.com", 3478, srflx_ip, sizeof(srflx_ip), &srflx_port);
-    }
-  }
   char turn_mapped_ip[24] = {0};
   uint16_t turn_mapped_port = 0;
-  bool has_turn_relay = TurnAllocate(turn_mapped_ip, sizeof(turn_mapped_ip), &turn_mapped_port);
+  bool has_turn_relay = false;
+  GatherCandidatesParallel(&has_srflx, srflx_ip, sizeof(srflx_ip), &srflx_port,
+                           &has_turn_relay, turn_mapped_ip, sizeof(turn_mapped_ip), &turn_mapped_port);
   if (has_turn_relay) {
     TurnTxBuf = (uint8_t *)heap_caps_malloc(TURN_TX_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -1174,8 +1346,10 @@ void WebRtcSession::TaskLoop() {
           srflx_ip, (unsigned)srflx_port, (int)has_srflx,
           RelayIp, (unsigned)RelayPort, (int)has_turn_relay, (int)IceCfg.relay_only);
 
-  // Reset StartMs after STUN/TURN allocation so ICE check timers start from actual Offer transmission
+  // Reset StartMs & liveness clocks after STUN/TURN allocation so timers start from actual Offer transmission
   StartMs = millis();
+  LastPeerRxMs = StartMs;
+  LastKeepaliveTxMs = StartMs;
 
   // Build SDP Offer (H.264 Constrained Baseline, video sendonly, rtcp-mux, actpass, 3-tier ICE)
   char *sdp = (char *)heap_caps_malloc(2048, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1250,8 +1424,23 @@ void WebRtcSession::TaskLoop() {
     Active = false;
     return;
   }
-  FrameBufCap = 393216;  // 384 KB supports full-motion HD/FHD frames and IDR keyframes without overflow
-  FrameBuf = (uint8_t *)heap_caps_malloc(FrameBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  FrameBufCap = 393216;  // 2 x 384 KB double-buffer in PSRAM for Core-1 encode + Core-0 async SRTP TX
+  FrameBuf[0] = (uint8_t *)heap_caps_malloc(FrameBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  FrameBuf[1] = (uint8_t *)heap_caps_malloc(FrameBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  FrameBufIdx = 0;
+  TxJobBuf = NULL;
+  TxJobLen = 0;
+  TxJobTs90k = 0;
+  TxLastOk = true;
+  TxWorkerExit = false;
+  TxStartSem = xSemaphoreCreateBinary();
+  TxIdleSem  = xSemaphoreCreateBinary();
+  if (TxStartSem && TxIdleSem) {
+    xSemaphoreGive(TxIdleSem);
+    if (xTaskCreatePinnedToCore(WebRtcTxWorkerEntry, "WebRtcTxC0", 6144, this, 3, &TxTaskHandle, 0) != pdPASS) {
+      TxTaskHandle = NULL;
+    }
+  }
 
   // Send SDP Offer back via Socket.IO callback
   if (OfferCb) {
@@ -1294,8 +1483,7 @@ void WebRtcSession::TaskLoop() {
     // 2. Receive all pending direct UDP packets (host + srflx)
     for (int iter = 0; iter < 8; iter++) {
       struct sockaddr_in from;
-      socklen_t flen = sizeof(from);
-      int n = recvfrom(UdpSock, rx_buf, 2048, 0, (struct sockaddr *)&from, &flen);
+      int n = RecvDatagramLocked(SockLock, UdpSock, rx_buf, 2048, &from);
       if (n <= 0) break;
       OnPeerPayload(rx_buf, (size_t)n, &from, false);
     }
@@ -1304,8 +1492,7 @@ void WebRtcSession::TaskLoop() {
     if (TurnAllocated && TurnSock >= 0) {
       for (int iter = 0; iter < 8; iter++) {
         struct sockaddr_in from;
-        socklen_t flen = sizeof(from);
-        int n = recvfrom(TurnSock, rx_buf, 2048, 0, (struct sockaddr *)&from, &flen);
+        int n = RecvDatagramLocked(SockLock, TurnSock, rx_buf, 2048, &from);
         if (n <= 0) break;
         HandleTurnPacket(rx_buf, (size_t)n);
       }
@@ -1375,12 +1562,25 @@ void WebRtcSession::TaskLoop() {
       break;
     }
 
+    // Dead-peer zombie-stream watchdog: send STUN keepalive every 4s and close session if peer disappears for >18s
+    if (SrtpStarted && HasPeerAddr) {
+      if ((now - LastKeepaliveTxMs) >= 4000UL) {
+        LastKeepaliveTxMs = now;
+        SendStunBindingRequest(&PeerAddr, false, PeerViaTurn);
+      }
+      if ((now - LastPeerRxMs) > 18000UL) {
+        LogDiag("[WEBRTC] Peer liveness timeout (18s without STUN/SRTCP), closing zombie session\n");
+        break;
+      }
+    }
+
     // Start SRTP + camera + H.264 encoder (raw YUV422 PIE for SD 640x480; compressed-domain JPEG-DCT PIE for HD/FHD)
     if (Dtls.state == DTLS_STATE_ESTABLISHED && !SrtpStarted) {
       if (WebRtcSrtpInit(&Srtp, Dtls.srtp_server_key, Dtls.srtp_server_salt, Ssrc, 96)) {
-        ActiveCfgFrameSize = SystemCamera.GetFrameSize();
-        uint16_t cfg_w = SystemCamera.GetFrameSizeWidth();
-        uint16_t cfg_h = SystemCamera.GetFrameSizeHeight();
+        WebRtcSrtpInitRx(&Srtp, Dtls.srtp_client_key, Dtls.srtp_client_salt);
+        ActiveCfgFrameSize = ResolveTargetFrameSize();
+        uint16_t cfg_w = 1280, cfg_h = 720;
+        SystemCamera.GetFrameSizeDimensions(ActiveCfgFrameSize, &cfg_w, &cfg_h);
         UseJpegDct = (cfg_w > 640 || cfg_h > 480);
         StreamW = UseJpegDct ? cfg_w : 640;
         StreamH = UseJpegDct ? cfg_h : 480;
@@ -1407,13 +1607,17 @@ void WebRtcSession::TaskLoop() {
           if (UseJpegDct) {
             bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
             JpegEncoder.SetSensorGainX16(SystemCamera.UpdateWebRtcAdaptiveJpegQuality(is_fhd, &active_jq));
+          } else {
+            Encoder.SetSensorGainX16(SystemCamera.UpdateWebRtcAdaptiveJpegQuality(false, NULL));
           }
           ActiveJpegQuality = active_jq;
           YuvStarted = true;
           SrtpStarted = true;
           ForceIdr = true;
-          LogDiag("[WEBRTC] SRTP + %s (%ux%u, via_turn=%d) READY! Streaming live camera...\n",
-                  UseJpegDct ? "JPEG-DCT->H.264" : "RAW-YUV422->H.264", StreamW, StreamH, (int)PeerViaTurn);
+          LastPeerRxMs = millis();
+          LastKeepaliveTxMs = LastPeerRxMs;
+          LogDiag("[WEBRTC] SRTP + %s (%ux%u, via_turn=%d, async_tx=%d) READY! Streaming live camera...\n",
+                  UseJpegDct ? "JPEG-DCT->H.264" : "RAW-YUV422->H.264", StreamW, StreamH, (int)PeerViaTurn, (int)(TxTaskHandle != NULL));
           continue;  // Drain any UDP/DTLS packets that arrived during camera init before sending first IDR
         } else {
           LogDiag("[WEBRTC] Failed to start camera or H264 encoder!\n");
@@ -1423,10 +1627,12 @@ void WebRtcSession::TaskLoop() {
     }
 
     // Support live mid-stream SD <-> HD <-> FHD resolution switching from the Prusa App / UI!
-    if (SrtpStarted && SystemCamera.GetFrameSize() != ActiveCfgFrameSize) {
-      ActiveCfgFrameSize = SystemCamera.GetFrameSize();
-      uint16_t new_w = SystemCamera.GetFrameSizeWidth();
-      uint16_t new_h = SystemCamera.GetFrameSizeHeight();
+    uint8_t desired_fs = SrtpStarted ? ResolveTargetFrameSize() : ActiveCfgFrameSize;
+    if (SrtpStarted && desired_fs != ActiveCfgFrameSize) {
+      WaitTxIdle();
+      ActiveCfgFrameSize = desired_fs;
+      uint16_t new_w = 1280, new_h = 720;
+      SystemCamera.GetFrameSizeDimensions(ActiveCfgFrameSize, &new_w, &new_h);
       bool new_jpeg = (new_w > 640 || new_h > 480);
       uint16_t target_w = new_jpeg ? new_w : 640;
       uint16_t target_h = new_jpeg ? new_h : 480;
@@ -1459,33 +1665,45 @@ void WebRtcSession::TaskLoop() {
         if (UseJpegDct) {
           bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
           JpegEncoder.SetSensorGainX16(SystemCamera.UpdateWebRtcAdaptiveJpegQuality(is_fhd, &ActiveJpegQuality));
+        } else {
+          Encoder.SetSensorGainX16(SystemCamera.UpdateWebRtcAdaptiveJpegQuality(false, NULL));
         }
         ForceIdr = true;
+        LastPeerRxMs = millis();
         fps_window_ms = millis();
         fps_window_frames = 0;
         continue;
       }
     }
 
-    // Grab frame from OV3660, encode/transcode to H.264, and send over SRTP
+    // Grab frame from OV3660, encode/transcode to H.264, and hand off to Core-0 async SRTP TX worker
     bool did_frame = false;
-    if (SrtpStarted && FrameBuf && (now - LastFrameMs >= frame_interval_ms)) {
+    uint8_t *cur_frame_buf = FrameBuf[FrameBufIdx];
+    if (SrtpStarted && cur_frame_buf && (now - LastFrameMs >= frame_interval_ms)) {
       camera_fb_t *fb = SystemCamera.GrabWebRtcYuvFrame();
       if (fb) {
         did_frame = true;
         LastFrameMs = now;
         H264PieStats st = {};
         size_t flen = 0;
+        if (!TxLastOk) {
+          TxLastOk = true;
+          ForceIdr = true;
+        }
         bool send_idr = ForceIdr || (FrameIdx == 10);
         if (!UseJpegDct) {
           if (fb->len >= 640 * 480 * 2) {
-            flen = Encoder.EncodeYuyvFrame(fb->buf, FrameBuf, FrameBufCap, send_idr, &st);
+            flen = Encoder.EncodeYuyvFrame(fb->buf, cur_frame_buf, FrameBufCap, send_idr, &st);
             if (flen > 0) ForceIdr = false;
             else ForceIdr = true;
           }
         } else {
           if (fb->len >= 256) {
-            flen = JpegEncoder.EncodeJpegFrame(fb->buf, fb->len, FrameBuf, FrameBufCap, send_idr, &st);
+            if (LastSnapTeeMs == 0 || (now - LastSnapTeeMs) >= 4000UL) {
+              SystemCamera.UpdateWebRtcSnapshot(fb->buf, fb->len, StreamW, StreamH);
+              LastSnapTeeMs = now;
+            }
+            flen = JpegEncoder.EncodeJpegFrame(fb->buf, fb->len, cur_frame_buf, FrameBufCap, send_idr, &st);
             if (flen > 0) {
               ForceIdr = false;
             } else {
@@ -1498,8 +1716,21 @@ void WebRtcSession::TaskLoop() {
 
         if (flen > 0) {
           uint32_t ts_90khz = (uint32_t)((uint64_t)(millis() - StartMs) * 90ULL);
-          if (!WebRtcSrtpSendH264Frame(&Srtp, FrameBuf, flen, ts_90khz, StaticSendToPeer, this)) {
-            ForceIdr = true;  // Recover immediately if any FU-A UDP packet failed to send
+          if (TxTaskHandle && TxStartSem && TxIdleSem) {
+            xSemaphoreTake(TxIdleSem, portMAX_DELAY);
+            if (!TxLastOk) {
+              TxLastOk = true;
+              ForceIdr = true;
+            }
+            TxJobBuf = cur_frame_buf;
+            TxJobLen = flen;
+            TxJobTs90k = ts_90khz;
+            FrameBufIdx ^= 1U;
+            xSemaphoreGive(TxStartSem);
+          } else {
+            if (!WebRtcSrtpSendH264Frame(&Srtp, cur_frame_buf, flen, ts_90khz, StaticSendToPeer, this)) {
+              ForceIdr = true;
+            }
           }
           fps_window_frames++;
           if (st.is_idr || fps_window_frames >= 30) {
@@ -1516,6 +1747,8 @@ void WebRtcSession::TaskLoop() {
               if (UseJpegDct) {
                 bool is_fhd = ((uint32_t)StreamW * StreamH > 1280UL * 720UL);
                 JpegEncoder.SetSensorGainX16(SystemCamera.UpdateWebRtcAdaptiveJpegQuality(is_fhd, &ActiveJpegQuality));
+              } else {
+                Encoder.SetSensorGainX16(SystemCamera.UpdateWebRtcAdaptiveJpegQuality(false, NULL));
               }
               fps_window_ms = millis();
               fps_window_frames = 0;
@@ -1533,6 +1766,15 @@ void WebRtcSession::TaskLoop() {
   }
 
   LogDiag("[WEBRTC] Session ended (stop=%d), restoring JPEG camera mode\n", (int)StopRequested);
+  if (TxTaskHandle && TxStartSem && TxIdleSem) {
+    xSemaphoreTake(TxIdleSem, portMAX_DELAY);
+    TxWorkerExit = true;
+    xSemaphoreGive(TxStartSem);
+    xSemaphoreTake(TxIdleSem, pdMS_TO_TICKS(500));
+    TxTaskHandle = NULL;
+  }
+  if (TxStartSem) { vSemaphoreDelete(TxStartSem); TxStartSem = NULL; }
+  if (TxIdleSem)  { vSemaphoreDelete(TxIdleSem);  TxIdleSem = NULL; }
   if (YuvStarted) {
     SystemCamera.StopWebRtcYuv();
     YuvStarted = false;
@@ -1540,7 +1782,8 @@ void WebRtcSession::TaskLoop() {
   Encoder.Free();
   JpegEncoder.Free();
   if (rx_buf) free(rx_buf);
-  if (FrameBuf) { free(FrameBuf); FrameBuf = NULL; }
+  if (FrameBuf[0]) { free(FrameBuf[0]); FrameBuf[0] = NULL; }
+  if (FrameBuf[1]) { free(FrameBuf[1]); FrameBuf[1] = NULL; }
   WebRtcSrtpFree(&Srtp);
   WebRtcDtlsFree(&Dtls);
   if (TurnAllocated && TurnSock >= 0) {

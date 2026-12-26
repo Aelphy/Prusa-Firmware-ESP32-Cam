@@ -32,6 +32,14 @@ Camera::Camera(Configuration* i_conf, Logs* i_log, int8_t i_FlashPin) {
   CameraFlashPin = i_FlashPin;
   StreamOnOff = false;
   WebRtcYuvMode = false;
+  VideoQualityTier = 2;
+  memset(&WebRtcSnapFb, 0, sizeof(WebRtcSnapFb));
+  WebRtcSnapBuf[0] = WebRtcSnapBuf[1] = NULL;
+  WebRtcSnapLen[0] = WebRtcSnapLen[1] = 0;
+  WebRtcSnapW[0] = WebRtcSnapW[1] = 0;
+  WebRtcSnapH[0] = WebRtcSnapH[1] = 0;
+  WebRtcSnapLatestIdx = -1;
+  WebRtcSnapPinnedIdx = -1;
   FrameBufferHeld = false;
   MegaCcmSensor = false;
   FrameSizeSupported = 0x1FF;  /* all frame sizes from the web, until the sensor is detected */
@@ -247,6 +255,12 @@ void Camera::LoadCameraCfgFromEeprom() {
   PhotoQuality = config->LoadPhotoQuality();
   FrameSize = config->LoadFrameSize();
   TFrameSize = TransformFrameSizeDataType(config->LoadFrameSize());
+  uint8_t saved_vq = EEPROM.read(EEPROM_ADDR_VIDEO_QUALITY_START);
+  if (saved_vq >= 1 && saved_vq <= 3) {
+    VideoQualityTier = saved_vq;
+  } else {
+    VideoQualityTier = (FrameSize == 8) ? 3 : 2;
+  }
   brightness = config->LoadBrightness();
   contrast = config->LoadContrast();
   saturation = config->LoadSaturation();
@@ -433,9 +447,11 @@ void Camera::ApplyCameraCfg() {
   }
   if (OV3660_PID != sensor->id.PID) {
     sensor->set_gainceiling(sensor, (gainceiling_t)0); // maximum gain 0 to 6 (on OV3660, 0 writes 0x0000 to 0x3A18/0x3A19 -> 0x gain / black image)
-  } else {
-    // On OV3660, set_gainceiling writes raw 10-bit 0x3A18:0x3A19; cap at 0x0138 (19.5x) instead of 0x03F8 (64x runaway digital noise!)
-    sensor->set_gainceiling(sensor, (gainceiling_t)0x0138);
+  } else if (sensor->set_reg) {
+    // OV3660 10-bit thermometer AGC ceiling (0x3A18:0x3A19): write 0x007F (15.5x pure analog gain, zero digital gain bits!)
+    // directly via set_reg, avoiding sensor_t::gainceiling uint8_t truncation and preventing 32x-64x warm-CMOS purple noise storms.
+    sensor->set_reg(sensor, 0x3A18, 0x03, 0x00);
+    sensor->set_reg(sensor, 0x3A19, 0xFF, 0x7F);
   }
   sensor->set_bpc(sensor, bpc);                       // bad pixel correction 0 = disable , 1 = enable
   sensor->set_wpc(sensor, wpc);                       // white pixel correction 0 = disable , 1 = enable
@@ -582,9 +598,33 @@ void Camera::GetCameraModel() {
 */
 void Camera::CapturePhoto() {
 
-  /* Skip periodic JPEG capture while WebRTC owns the camera in YUV422 mode */
+  /* While WebRTC owns the camera, serve the latest zero-glitch JPEG frame teed from HD/FHD WebRTC streaming */
   if (true == WebRtcYuvMode) {
-    CameraCaptureSuccess = false;
+    if (true == PhotoSending) {
+      return;
+    }
+    if (xSemaphoreTake(frameBufferSemaphore, pdMS_TO_TICKS(100))) {
+      ReturnFrameBufferToDriver();
+      if (WebRtcSnapLatestIdx >= 0 && WebRtcSnapBuf[WebRtcSnapLatestIdx] != NULL && WebRtcSnapLen[WebRtcSnapLatestIdx] > 100) {
+        int idx = WebRtcSnapLatestIdx;
+        WebRtcSnapPinnedIdx = (int8_t)idx;
+        WebRtcSnapFb.buf = WebRtcSnapBuf[idx];
+        WebRtcSnapFb.len = WebRtcSnapLen[idx];
+        WebRtcSnapFb.width = WebRtcSnapW[idx];
+        WebRtcSnapFb.height = WebRtcSnapH[idx];
+        WebRtcSnapFb.format = PIXFORMAT_JPEG;
+        FrameBuffer = &WebRtcSnapFb;
+        FrameBufferHeld = false;
+        update_exif_from_cfg(imageExifRotation);
+        get_exif_header(FrameBuffer, &PhotoExifData.header, &PhotoExifData.len);
+        PhotoExifData.offset = get_jpeg_data_offset(FrameBuffer);
+        CameraCaptureSuccess = true;
+        CameraCaptureFailedCounter = 0;
+      } else {
+        CameraCaptureSuccess = false;
+      }
+      xSemaphoreGive(frameBufferSemaphore);
+    }
     return;
   }
 
@@ -1026,8 +1066,8 @@ bool Camera::CopyPhoto(uint8_t **o_buf, size_t *o_len, uint32_t i_timeout) {
     return false;
   }
 
-  /* only a held frame buffer, a returned one is overwritten by the camera driver */
-  if ((true == CameraCaptureSuccess) && (true == FrameBufferHeld) && (NULL != FrameBuffer) && (NULL != FrameBuffer->buf) && (FrameBuffer->len > 0)) {
+  /* only a held frame buffer (or pinned WebRTC snapshot tee buffer), a returned one is overwritten by the camera driver */
+  if ((true == CameraCaptureSuccess) && ((true == FrameBufferHeld) || (FrameBuffer == &WebRtcSnapFb)) && (NULL != FrameBuffer) && (NULL != FrameBuffer->buf) && (FrameBuffer->len > 0)) {
     /* EXIF header replaces the beginning of the JPEG data (up to offset) */
     bool exif = ((NULL != PhotoExifData.header) && (PhotoExifData.offset <= FrameBuffer->len));
     size_t exif_len = (true == exif) ? PhotoExifData.len : 0;
@@ -1705,7 +1745,10 @@ bool Camera::StartWebRtcYuv(uint16_t width, uint16_t height) {
   ApplyCameraCfg();
   sensor_t *s = esp_camera_sensor_get();
   if (s && s->id.PID == OV3660_PID) {
-    if (s->set_gainceiling) s->set_gainceiling(s, (gainceiling_t)0x0138); // 19.5x gain cap prevents 64x digital grain storm without dropping FPS
+    if (s->set_reg) {
+      s->set_reg(s, 0x3A18, 0x03, 0x00);
+      s->set_reg(s, 0x3A19, 0xFF, 0x7F);  // 15.5x pure analog gain cap (zero digital gain)
+    }
     if (s->set_pll) {
       // Override esp32-camera's legacy 4.44-fps classic-ESP32 YUV422 PLL throttle:
       // 20 MHz XCLK -> VCO=300 MHz, PLLCLK=120 MHz, SYSCLK=30 MHz (~16.7 fps), PCLK=20 MHz (glitch-free DVP)
@@ -1757,7 +1800,10 @@ bool Camera::StartWebRtcJpeg(framesize_t fs, uint8_t jpeg_quality, uint32_t xclk
   sensor_t *s = esp_camera_sensor_get();
   if (s && s->id.PID == OV3660_PID) {
     // Note: do NOT force set_aec2(1) here — on OV3660, 0x3A00[2] enables night-mode dummy-line insertion (dropping 21.77 fps -> 8.77 fps)!
-    if (s->set_gainceiling) s->set_gainceiling(s, (gainceiling_t)0x0138); // Cap WebRTC gain at 19.5x (16x analog + 1.22x max digital, zero 64x digital speckle)
+    if (s->set_reg) {
+      s->set_reg(s, 0x3A18, 0x03, 0x00);
+      s->set_reg(s, 0x3A19, 0xFF, 0x7F);  // 15.5x pure analog gain cap (zero digital gain snow on warm sensor)
+    }
     // For 16:9 HD/FHD (1092 active rows, default VTS=1322 with 230 blanking lines), trim VTS to 1124 (0x0464)
     // for +18% faster readout (~21.2-21.7 fps max in lit scenes) while keeping stock rock-solid JPEG PLL:
     if ((fs == FRAMESIZE_HD || fs == FRAMESIZE_FHD) && s->set_reg) {
@@ -1775,24 +1821,29 @@ uint8_t Camera::UpdateWebRtcAdaptiveJpegQuality(bool is_fhd, uint8_t *io_cur_jq)
   if (!s || s->id.PID != OV3660_PID || !s->get_reg) {
     return 16;
   }
+  int hi = s->get_reg(s, 0x350A, 0x03);
   int raw = s->get_reg(s, 0x350B, 0xFF);
   if (raw < 0) return 16;
 
-  // OV3660 0x350B: bits [7:4] thermometer 2x steps, bits [3:0] fine (1 + fine/16) -> 16 = 1.0x gain
+  // OV3660 10-bit gain (0x350A[1:0]:0x350B[7:0]): 6 thermometer 2x steps + 4-bit fine (1 + fine/16) -> 16 = 1.0x gain
   uint32_t mult = 1U;
   if (raw & 0x10) mult <<= 1;
   if (raw & 0x20) mult <<= 1;
   if (raw & 0x40) mult <<= 1;
   if (raw & 0x80) mult <<= 1;
+  if (hi > 0 && (hi & 0x01)) mult <<= 1;
+  if (hi > 0 && (hi & 0x02)) mult <<= 1;
   uint32_t gain_x16 = mult * (16U + (uint32_t)(raw & 0x0F));
 
   uint8_t target_jq;
   if (gain_x16 <= 32U) {
     target_jq = is_fhd ? 24 : 18;  // Bright LED / daylight (<= 2.0x gain): razor-sharp 8x8 JPEG DCT blocks
   } else if (gain_x16 <= 72U) {
-    target_jq = is_fhd ? 29 : 21;  // Well-lit indoor (<= 4.5x gain)
+    target_jq = is_fhd ? 30 : 21;  // Well-lit indoor (<= 4.5x gain)
+  } else if (gain_x16 <= 144U) {
+    target_jq = is_fhd ? 36 : 25;  // Moderate indoor (<= 9.0x gain)
   } else {
-    target_jq = is_fhd ? 35 : 24;  // Normal/dim indoor (> 4.5x gain): clean detail without encoding high-gain sensor grain
+    target_jq = is_fhd ? 42 : 28;  // Dim / shadow (> 9.0x gain): suppresses unbinned warm-CMOS shot grain so FHD stays fast & clean
   }
 
   if (io_cur_jq && *io_cur_jq != target_jq && s->set_quality) {
@@ -1806,6 +1857,7 @@ void Camera::StopWebRtcYuv() {
   xSemaphoreTake(frameBufferSemaphore, portMAX_DELAY);
   if (true == WebRtcYuvMode) {
     WebRtcYuvMode = false;
+    WebRtcSnapLatestIdx = -1;
     ReinitRequest = false;
     esp_camera_deinit();
     FrameBufferHeld = false;
@@ -1815,6 +1867,56 @@ void Camera::StopWebRtcYuv() {
     CaptureRequest = true;
   }
   xSemaphoreGive(frameBufferSemaphore);
+}
+
+void Camera::UpdateWebRtcSnapshot(const uint8_t *jpg, size_t len, uint16_t w, uint16_t h) {
+  if (!jpg || len <= 128 || len > WEBRTC_SNAP_BUF_CAP || PhotoSending) return;
+  if (xSemaphoreTake(frameBufferSemaphore, pdMS_TO_TICKS(5)) != pdTRUE) return;
+  if (!PhotoSending) {
+    int write_idx = (WebRtcSnapPinnedIdx == 0) ? 1 : ((WebRtcSnapPinnedIdx == 1) ? 0 : ((WebRtcSnapLatestIdx == 0) ? 1 : 0));
+    if (!WebRtcSnapBuf[write_idx]) {
+      WebRtcSnapBuf[write_idx] = (uint8_t *)heap_caps_malloc(WEBRTC_SNAP_BUF_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (WebRtcSnapBuf[write_idx]) {
+      memcpy(WebRtcSnapBuf[write_idx], jpg, len);
+      WebRtcSnapLen[write_idx] = len;
+      WebRtcSnapW[write_idx] = w;
+      WebRtcSnapH[write_idx] = h;
+      WebRtcSnapLatestIdx = (int8_t)write_idx;
+    }
+  }
+  xSemaphoreGive(frameBufferSemaphore);
+}
+
+void Camera::SetVideoQualityTier(uint8_t tier) {
+  if (tier < 1 || tier > 3) return;
+  if (VideoQualityTier != tier || EEPROM.read(EEPROM_ADDR_VIDEO_QUALITY_START) != tier) {
+    VideoQualityTier = tier;
+    EEPROM.write(EEPROM_ADDR_VIDEO_QUALITY_START, tier);
+    EEPROM.commit();
+    log->AddEvent(LogLevel_Info, F("Set WebRTC video quality tier: "), String(tier));
+  }
+}
+
+uint8_t Camera::GetVideoQualityTier() {
+  return (VideoQualityTier >= 1 && VideoQualityTier <= 3) ? VideoQualityTier : 2;
+}
+
+uint8_t Camera::GetWebRtcFrameSize(uint8_t override_tier) {
+  uint8_t tier = (override_tier >= 1 && override_tier <= 3) ? override_tier : GetVideoQualityTier();
+  if (tier == 1) return 2;  // 640x480 VGA (SD)
+  if (tier == 2 && (FrameSizeSupported & (1U << 7))) return 7;  // 1280x720 HD
+  if (tier == 3 && (FrameSizeSupported & (1U << 8))) return 8;  // 1920x1080 FHD
+  if (FrameSizeSupported & (1U << 8)) return 8;
+  if (FrameSizeSupported & (1U << 6)) return 6;
+  if (FrameSizeSupported & (1U << 7)) return 7;
+  return 2;
+}
+
+void Camera::GetFrameSizeDimensions(uint8_t fs, uint16_t *out_w, uint16_t *out_h) {
+  framesize_t tfs = TransformFrameSizeDataType(fs);
+  if (out_w) *out_w = resolution[tfs].width;
+  if (out_h) *out_h = resolution[tfs].height;
 }
 
 camera_fb_t *Camera::GrabWebRtcYuvFrame() {

@@ -1085,6 +1085,7 @@ H264JpegDctEncoder::H264JpegDctEncoder() {
   FrameNum = IdrPicId = 0;
   Qp = 28;
   SensorGainX16 = 16;
+  LastRestartInterval = 0;
   Initialized = false;
   AllSram = false;
   Borders = NULL;
@@ -2044,6 +2045,7 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
   JpegParseCtx &jctx = *Jctx;
   if (!ParseJpegHeaders(jpeg_buf, jpeg_len, &jctx)) return 0;
   if (jctx.width != Width || jctx.height != Height) return 0;
+  LastRestartInterval = jctx.restart_interval;
 
   bool is_idr = force_idr || (FrameNum == 0) || (FrameNum >= 120);
   if (is_idr) FrameNum = 0;
@@ -2060,10 +2062,11 @@ H264JpegDctEncoder::EncodeJpegFrame(const uint8_t *jpeg_buf, size_t jpeg_len,
   if (qp > 31) qp = 31;
   uint16_t refresh_row = (uint16_t)(FrameNum % MbH);
 
-  // Per-8x8-block Parseval DCT SSD threshold (zero qd^2 motion inflation; gentle 12*gain_x16 thermal-grain floor prevents 16x-gain false triggers!)
+  // Per-8x8-block Parseval DCT SSD threshold: 1:1 unbinned FHD pixels carry ~2.5x higher high-gain Bayer shot-noise variance than 2x2-downscaled HD
+  bool is_fhd_res = ((uint32_t)MbW * MbH > 3600U);
   uint32_t qy_step = jctx.qtab[jctx.comp_qt[0]][1];
   uint32_t qc_step = jctx.qtab[jctx.comp_qt[1]][1];
-  uint32_t gain_floor = (uint32_t)SensorGainX16 * 12U;
+  uint32_t gain_floor = (uint32_t)SensorGainX16 * (is_fhd_res ? 32U : 14U);
   const uint32_t kSkipYSsdThresh = 4000U + 11U * qy_step * qy_step + gain_floor;
   const uint32_t kSkipCSsdThresh = 5600U + 14U * qc_step * qc_step + gain_floor;
 

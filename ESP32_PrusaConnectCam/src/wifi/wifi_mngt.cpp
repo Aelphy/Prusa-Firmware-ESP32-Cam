@@ -10,6 +10,7 @@
 */
 
 #include "wifi_mngt.h"
+#include "../webrtc/webrtc_session.h"
 
 WiFiMngt SystemWifiMngt(&SystemConfig, &SystemLog, &SystemCamera);
 
@@ -149,8 +150,19 @@ void WiFiMngt::Init() {
    @return none
 */
 void WiFiMngt::WifiManagement() {
-  /* check disable service AP */
+  /* Immediately suspend unused ServiceAP beacons when a live WebRTC video stream starts after boot so 100ms SoftAP beacons don't add RTP jitter */
   unsigned long currentMillis = millis();
+  if ((true == ServiceMode) && (true == SystemWebRtc.IsActive()) &&
+      (true == config->CheckActifeWifiCfgFlag()) && (WL_CONNECTED == WiFi.status()) &&
+      (false == FirmwareUpdate.Processing) && (WiFi.softAPgetStationNum() == 0)) {
+    log->AddEvent(LogLevel_Info, F("Disable unused service AP mode for active WebRTC stream"));
+    WiFi.mode(WIFI_STA);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    WiFiMode = F("Client");
+    ServiceMode = false;
+  }
+
+  /* check disable service AP */
   if (currentMillis - TaskAp_previousMillis >= STA_AP_MODE_TIMEOUT) {
     TaskAp_previousMillis = currentMillis;
     if ((true == config->CheckActifeWifiCfgFlag()) && (true == ServiceMode) && (WL_CONNECTED == WiFi.status())

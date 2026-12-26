@@ -47,15 +47,17 @@ public:
 
   void Init(WebRtcSendOfferFn offer_cb, void *cb_ctx);
   void OnRequest(const char *req_id, uint32_t fps, uint32_t ttl_sec,
-                 const WebRtcIceConfig *ice_cfg);
+                 const WebRtcIceConfig *ice_cfg, uint8_t req_video_tier = 0,
+                 bool req_tier_turn_only = false);
   void OnAnswer(const char *sdp_str);
   void OnRemoteCandidate(const char *cand_str);
   void Stop();
   bool IsActive() const { return Active; }
   String GetDiagLog();
 
-  // Called by FreeRTOS task
+  // Called by FreeRTOS tasks
   void TaskLoop();
+  void TxWorkerLoop();
 
 private:
   WebRtcIdentity Identity;
@@ -66,6 +68,17 @@ private:
   volatile bool StopRequested;
   TaskHandle_t TaskHandle;
   SemaphoreHandle_t Lock;
+  SemaphoreHandle_t SockLock;
+
+  // Core-0 Async SRTP + Paced UDP TX Worker (double-buffered off Core 1's encode path)
+  TaskHandle_t TxTaskHandle;
+  SemaphoreHandle_t TxStartSem;
+  SemaphoreHandle_t TxIdleSem;
+  volatile bool TxWorkerExit;
+  const uint8_t *TxJobBuf;
+  size_t TxJobLen;
+  uint32_t TxJobTs90k;
+  volatile bool TxLastOk;
 
   int UdpSock;
   uint16_t LocalPort;
@@ -78,6 +91,12 @@ private:
   uint32_t TargetFps;
   uint32_t TtlSec;
   uint32_t StartMs;
+  uint32_t LastPeerRxMs;
+  uint32_t LastKeepaliveTxMs;
+  uint32_t LastSnapTeeMs;
+  uint8_t RequestedVideoTier;
+  bool RequestedTierTurnOnly;
+  uint8_t InitialCameraVideoTier;
   WebRtcIceConfig IceCfg;
 
   // RFC 5766 TURN-UDP relay state
@@ -116,20 +135,23 @@ private:
   uint32_t FrameIdx;
   uint32_t LastFrameMs;
   uint32_t LastStunCheckMs;
-  uint8_t *FrameBuf;
+  uint8_t *FrameBuf[2];
+  uint8_t FrameBufIdx;
   size_t FrameBufCap;
   char *DiagLog;
   size_t DiagLogLen;
 
   void LogDiag(const char *fmt, ...);
+  void WaitTxIdle();
+  uint8_t ResolveTargetFrameSize();
   bool HasSameSubnetHostCandidate() const;
   int FindRemoteCandidate(const struct sockaddr_in *from) const;
   int EnsureRemoteCandidateUnlocked(const struct sockaddr_in *from, bool is_host, bool is_relay, uint32_t prio);
 
-  bool DiscoverSrflx(const char *stun_host, uint16_t stun_port, char *out_ip, size_t ip_cap, uint16_t *out_port);
+  void GatherCandidatesParallel(bool *out_has_srflx, char *srflx_ip, size_t ip_cap, uint16_t *srflx_port,
+                                bool *out_has_turn, char *turn_mapped_ip, size_t tm_cap, uint16_t *turn_mapped_port);
   void ComputeTurnKey();
   size_t AppendTurnAuth(uint8_t *pkt, size_t pos) const;
-  bool TurnAllocate(char *srflx_fallback_ip, size_t ip_cap, uint16_t *srflx_fallback_port);
   bool TurnSendChannelBind(int cand_idx);
   bool TurnSendRefresh(uint32_t lifetime_sec);
   bool TurnSendToAddr(const struct sockaddr_in *dst, const uint8_t *data, size_t len);

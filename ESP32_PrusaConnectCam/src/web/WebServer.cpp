@@ -18,18 +18,88 @@ struct WebRtcBenchJob {
   uint32_t          xclk;
   bool              auto_jq;
   uint8_t           jq;
-  int               fs_mode;
+  int               fs_mode;  // 0=SD (640x480 YUV422), 1=HD (1280x720 JPEG), 2=FHD (1920x1080 JPEG)
   int               r3036;
   uint8_t          *out_buf;
   size_t            out_cap;
   size_t            out_len;
   bool              ok;
-  char              hdr[256];
+  char              hdr[280];
   SemaphoreHandle_t done_sem;
 };
 
 static void WebRtcBenchCore1Task(void *arg) {
   WebRtcBenchJob *job = (WebRtcBenchJob *)arg;
+  if (job->fs_mode == 0) {
+    H264PieEncoder *yenc = new H264PieEncoder();
+    if (!yenc || !job->out_buf || !SystemCamera.StartWebRtcYuv(640, 480) || !yenc->Init(640, 480)) {
+      SystemCamera.StopWebRtcYuv();
+      if (yenc) { yenc->Free(); delete yenc; }
+      job->ok = false;
+      xSemaphoreGive(job->done_sem);
+      vTaskDelete(NULL);
+      return;
+    }
+    for (int i = 0; i < 8; i++) {
+      camera_fb_t *wf = SystemCamera.GrabWebRtcYuvFrame();
+      if (wf) SystemCamera.ReturnWebRtcYuvFrame(wf);
+      vTaskDelay(pdMS_TO_TICKS(55));
+    }
+    uint8_t gx16 = SystemCamera.UpdateWebRtcAdaptiveJpegQuality(false, NULL);
+    yenc->SetSensorGainX16(gx16);
+    uint32_t ts0 = micros();
+    int raw_cnt = 0;
+    while (raw_cnt < 12 && (micros() - ts0) < 2500000UL) {
+      camera_fb_t *fb = SystemCamera.GrabWebRtcYuvFrame();
+      if (fb) {
+        raw_cnt++;
+        SystemCamera.ReturnWebRtcYuvFrame(fb);
+      }
+    }
+    uint32_t raw_us = micros() - ts0;
+
+    size_t out_len = 0;
+    uint32_t idr_enc_us = 0, p_enc_us_sum = 0;
+    int p_cnt = 0, ok_frames = 0;
+    uint8_t last_qp = 0;
+    uint32_t skip_mbs_sum = 0, total_mbs_sum = 0;
+    uint32_t te0 = micros();
+    for (int f = 0; f < 16 && (micros() - te0) < 3500000UL; f++) {
+      camera_fb_t *fb = SystemCamera.GrabWebRtcYuvFrame();
+      if (!fb) continue;
+      H264PieStats st = {};
+      if (fb->len >= 640 * 480 * 2 && out_len + 120000 < job->out_cap) {
+        size_t n = yenc->EncodeYuyvFrame(fb->buf, job->out_buf + out_len, job->out_cap - out_len, (f == 0), &st);
+        if (n > 0) {
+          out_len += n;
+          ok_frames++;
+          last_qp = st.qp_used;
+          if (f == 0) idr_enc_us = st.encode_us;
+          else { p_enc_us_sum += st.encode_us; p_cnt++; skip_mbs_sum += st.skipped_mbs; total_mbs_sum += st.total_mbs; }
+        }
+      }
+      SystemCamera.ReturnWebRtcYuvFrame(fb);
+    }
+    uint32_t live_us = micros() - te0;
+    SystemCamera.StopWebRtcYuv();
+    yenc->Free();
+    delete yenc;
+
+    job->out_len = out_len;
+    job->ok = true;
+    snprintf(job->hdr, sizeof(job->hdr),
+             "mode=SD_YUV422 gx16=%u qp=%u skip=%.1f%% raw_fps=%.2f live_fps=%.2f idr_ms=%.1f p_ms=%.1f frames=%d",
+             (unsigned)gx16, (unsigned)last_qp, total_mbs_sum ? (100.0f * skip_mbs_sum / total_mbs_sum) : 0.0f,
+             (raw_us > 0) ? (raw_cnt * 1000000.0f / raw_us) : 0.0f,
+             (live_us > 0) ? (ok_frames * 1000000.0f / live_us) : 0.0f,
+             idr_enc_us / 1000.0f,
+             p_cnt ? (p_enc_us_sum / (1000.0f * p_cnt)) : 0.0f,
+             ok_frames);
+    xSemaphoreGive(job->done_sem);
+    vTaskDelete(NULL);
+    return;
+  }
+
   framesize_t fs = (job->fs_mode == 2) ? FRAMESIZE_FHD : FRAMESIZE_HD;
   uint16_t w = (job->fs_mode == 2) ? 1920 : 1280;
   uint16_t h = (job->fs_mode == 2) ? 1080 : 720;
@@ -107,6 +177,7 @@ static void WebRtcBenchCore1Task(void *arg) {
   }
   uint32_t live_us = micros() - te0;
   bool all_sram = enc->IsAllInternalSram();
+  uint16_t parsed_dri = enc->GetLastRestartInterval();
   SystemCamera.StopWebRtcYuv();
   enc->Free();
   delete enc;
@@ -114,8 +185,9 @@ static void WebRtcBenchCore1Task(void *arg) {
   job->out_len = out_len;
   job->ok = true;
   snprintf(job->hdr, sizeof(job->hdr),
-           "xclk=%lu pll=%02X/%02X/%02X/%02X jq=%u gx16=%u qp=%u skip=%.1f%% jpg_avg=%uB raw_fps=%.2f live_fps=%.2f idr_ms=%.1f p_ms=%.1f frames=%d sram=%d",
+           "xclk=%lu pll=%02X/%02X/%02X/%02X jq=%u gx16=%u dri=%u qp=%u skip=%.1f%% jpg_avg=%uB raw_fps=%.2f live_fps=%.2f idr_ms=%.1f p_ms=%.1f frames=%d sram=%d",
            (unsigned long)job->xclk, p3034, p3035, p3036, p3037, (unsigned)job->jq, (unsigned)gx16,
+           (unsigned)parsed_dri,
            (unsigned)last_qp, total_mbs_sum ? (100.0f * skip_mbs_sum / total_mbs_sum) : 0.0f,
            (unsigned)(raw_cnt ? (raw_jpg_sum / raw_cnt) : 0),
            (raw_us > 0) ? (raw_cnt * 1000000.0f / raw_us) : 0.0f,
@@ -412,7 +484,7 @@ void Server_InitWebServer_WebPages() {
     WebRtcBenchJob job = {};
     job.xclk    = request->hasParam("xclk")  ? (uint32_t)request->getParam("xclk")->value().toInt() : 20000000UL;
     job.auto_jq = !request->hasParam("jq");
-    job.fs_mode = request->hasParam("fs")    ? request->getParam("fs")->value().toInt()             : 1; // 1=HD, 2=FHD
+    job.fs_mode = request->hasParam("fs")    ? request->getParam("fs")->value().toInt()             : 1; // 0=SD, 1=HD, 2=FHD
     job.jq      = job.auto_jq ? ((job.fs_mode == 2) ? 29 : 21)
                               : (uint8_t)request->getParam("jq")->value().toInt();
     job.r3036   = request->hasParam("r3036") ? request->getParam("r3036")->value().toInt()          : -1;
@@ -717,6 +789,13 @@ void Server_InitWebServer_Sets() {
     if (request->hasParam("photo_quality")) {
       SystemLog.AddEvent(LogLevel_Verbose, F("Set photo_quality"));
       SystemCamera.SetPhotoQuality(73 - request->getParam("photo_quality")->value().toInt());
+      response_msg = MSG_SAVE_OK;
+      response = true;
+    }
+
+    /* set decoupled WebRTC video quality tier (1=SD, 2=HD, 3=FHD) */
+    if (request->hasParam("video_quality")) {
+      SystemCamera.SetVideoQualityTier((uint8_t)request->getParam("video_quality")->value().toInt());
       response_msg = MSG_SAVE_OK;
       response = true;
     }
@@ -1392,6 +1471,7 @@ char *Server_GetJsonData() {
   doc_json["snapshotUploadStatus"] = (true == Connect.GetSnapshotUploadEnable()) ? "" : "Photo upload disabled remotely";
   doc_json["photoquality"] = String(73 - SystemCamera.GetPhotoQuality());
   doc_json["framesize"] = String(SystemCamera.GetFrameSize());
+  doc_json["videoquality"] = String(SystemCamera.GetVideoQualityTier());
   doc_json["framesizes"] = SystemCamera.GetFrameSizeSupported();
   doc_json["cam_full_cfg"] = Server_TranslateBoolToString(SystemCamera.GetFullCfgSupported());
   doc_json["brightness"] = String(SystemCamera.GetBrightness());

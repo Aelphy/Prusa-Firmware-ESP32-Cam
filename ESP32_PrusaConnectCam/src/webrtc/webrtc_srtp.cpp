@@ -2,6 +2,8 @@
 #include "webrtc_crypto.h"
 
 #include <string.h>
+#include <stdlib.h>
+#include <esp_heap_caps.h>
 
 #define RTP_MAX_PAYLOAD 1160  // Keep SRTP UDP packet comfortably < 1200 bytes MTU
 
@@ -32,7 +34,18 @@ void WebRtcSrtpFree(WebRtcSrtp *srtp) {
   if (!srtp) return;
   WebRtcDestroyKey(&srtp->enc_kid);
   WebRtcDestroyKey(&srtp->auth_kid);
+  WebRtcDestroyKey(&srtp->rx_enc_kid);
+  WebRtcDestroyKey(&srtp->rx_auth_kid);
+  if (srtp->tx_ring) {
+    free(srtp->tx_ring);
+    srtp->tx_ring = NULL;
+  }
+  if (srtp->tx_lock) {
+    vSemaphoreDelete(srtp->tx_lock);
+    srtp->tx_lock = NULL;
+  }
   srtp->ready = false;
+  srtp->rx_srtcp_ready = false;
 }
 
 bool WebRtcSrtpInit(WebRtcSrtp *srtp, const uint8_t master_key[16], const uint8_t master_salt[14],
@@ -54,7 +67,162 @@ bool WebRtcSrtpInit(WebRtcSrtp *srtp, const uint8_t master_key[16], const uint8_
     WebRtcSrtpFree(srtp);
     return false;
   }
+  srtp->tx_lock = xSemaphoreCreateMutex();
+  srtp->tx_ring = (WebRtcSrtpCacheSlot *)heap_caps_calloc(
+      WEBRTC_SRTP_CACHE_SLOTS, sizeof(WebRtcSrtpCacheSlot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   srtp->ready = true;
+  return true;
+}
+
+bool WebRtcSrtpInitRx(WebRtcSrtp *srtp, const uint8_t peer_master_key[16], const uint8_t peer_master_salt[14]) {
+  if (!srtp || !peer_master_key || !peer_master_salt) return false;
+  WebRtcDestroyKey(&srtp->rx_enc_kid);
+  WebRtcDestroyKey(&srtp->rx_auth_kid);
+  srtp->rx_srtcp_ready = false;
+
+  // RFC 3711 §4.3.2 SRTCP key derivation labels: 0x03 = encryption, 0x04 = auth, 0x05 = salting
+  if (!SrtpKdf(peer_master_key, peer_master_salt, 0x03, srtp->rx_srtcp_enc_key, 16) ||
+      !SrtpKdf(peer_master_key, peer_master_salt, 0x04, srtp->rx_srtcp_auth_key, 20) ||
+      !SrtpKdf(peer_master_key, peer_master_salt, 0x05, srtp->rx_srtcp_salt, 14)) {
+    return false;
+  }
+  if (!WebRtcAes128CtrImportKey(srtp->rx_srtcp_enc_key, &srtp->rx_enc_kid) ||
+      !WebRtcHmacSha1ImportKey(srtp->rx_srtcp_auth_key, 20, &srtp->rx_auth_kid)) {
+    WebRtcDestroyKey(&srtp->rx_enc_kid);
+    WebRtcDestroyKey(&srtp->rx_auth_kid);
+    return false;
+  }
+  srtp->rx_srtcp_ready = true;
+  return true;
+}
+
+static inline void CacheOutgoingSrtp(WebRtcSrtp *srtp, const uint8_t *pkt, size_t srtp_len) {
+  if (!srtp->tx_ring || !srtp->tx_lock || srtp_len < 22 || srtp_len > WEBRTC_SRTP_MAX_PKT_LEN) {
+    return;
+  }
+  uint16_t seq = ((uint16_t)pkt[2] << 8) | pkt[3];
+  xSemaphoreTake(srtp->tx_lock, portMAX_DELAY);
+  WebRtcSrtpCacheSlot &slot = srtp->tx_ring[seq & (WEBRTC_SRTP_CACHE_SLOTS - 1)];
+  slot.seq = seq;
+  slot.len = (uint16_t)srtp_len;
+  memcpy(slot.pkt, pkt, srtp_len);
+  slot.valid = true;
+  xSemaphoreGive(srtp->tx_lock);
+}
+
+bool WebRtcSrtpHandleSrtcp(WebRtcSrtp *srtp, const uint8_t *pkt, size_t len,
+                           WebRtcUdpSendFn send_fn, void *ctx,
+                           bool *out_need_idr, uint16_t *out_nack_resent) {
+  if (out_need_idr) *out_need_idr = false;
+  if (out_nack_resent) *out_nack_resent = 0;
+  if (!srtp || !pkt || len < 8 || (pkt[0] >> 6) != 2) return false;
+
+  if (!srtp->rx_srtcp_ready) {
+    uint8_t pt = pkt[1];
+    uint8_t fmt = pkt[0] & 0x1F;
+    if (pt == 206 && (fmt == 1 || fmt == 4)) {
+      if (out_need_idr) *out_need_idr = true;
+      return true;
+    }
+    return false;
+  }
+
+  // RFC 3711 §3.4: [8B RTCP hdr] [payload] [4B E||SRTCP_index] [10B HMAC-SHA1-80 tag]
+  if (len < 22 || len > 1038) return false;
+  size_t plain_len = len - 14;
+
+  uint8_t tag20[20];
+  bool mac_ok = (srtp->rx_auth_kid != 0)
+    ? WebRtcHmacSha1WithKey(srtp->rx_auth_kid, pkt, len - 10, tag20)
+    : WebRtcHmacSha1(srtp->rx_srtcp_auth_key, 20, pkt, len - 10, tag20);
+  if (!mac_ok) return false;
+
+  uint8_t diff = 0;
+  const uint8_t *rx_tag = pkt + (len - 10);
+  for (int i = 0; i < 10; i++) diff |= (uint8_t)(tag20[i] ^ rx_tag[i]);
+  if (diff != 0) return false;
+
+  const uint8_t *idx_ptr = pkt + plain_len;
+  uint32_t e_idx = ((uint32_t)idx_ptr[0] << 24) | ((uint32_t)idx_ptr[1] << 16) |
+                   ((uint32_t)idx_ptr[2] << 8)  | (uint32_t)idx_ptr[3];
+  bool encrypted = (e_idx & 0x80000000UL) != 0;
+  uint32_t srtcp_idx = e_idx & 0x7FFFFFFFUL;
+
+  uint8_t plain[1024];
+  memcpy(plain, pkt, plain_len);
+
+  if (encrypted && plain_len > 8) {
+    // RFC 3711 §4.1.1 & §3.4: IV = (k_s << 16) XOR (SSRC << 64) XOR (srtcp_idx << 16)
+    uint8_t iv[16];
+    memcpy(iv, srtp->rx_srtcp_salt, 14);
+    iv[14] = 0;
+    iv[15] = 0;
+    iv[4]  ^= pkt[4];
+    iv[5]  ^= pkt[5];
+    iv[6]  ^= pkt[6];
+    iv[7]  ^= pkt[7];
+    iv[10] ^= (uint8_t)(srtcp_idx >> 24);
+    iv[11] ^= (uint8_t)(srtcp_idx >> 16);
+    iv[12] ^= (uint8_t)(srtcp_idx >> 8);
+    iv[13] ^= (uint8_t)(srtcp_idx & 0xFF);
+
+    bool dec_ok = (srtp->rx_enc_kid != 0)
+      ? WebRtcAes128CtrWithKey(srtp->rx_enc_kid, iv, plain + 8, plain_len - 8, plain + 8)
+      : WebRtcAes128Ctr(srtp->rx_srtcp_enc_key, iv, plain + 8, plain_len - 8, plain + 8);
+    if (!dec_ok) return false;
+  }
+
+  size_t off = 0;
+  uint16_t resent_cnt = 0;
+  uint8_t retransmit_pkt[WEBRTC_SRTP_MAX_PKT_LEN];
+
+  while (off + 8 <= plain_len) {
+    uint8_t b0 = plain[off];
+    if ((b0 >> 6) != 2) break;
+    uint8_t pt = plain[off + 1];
+    uint8_t fmt = b0 & 0x1F;
+    uint16_t words = ((uint16_t)plain[off + 2] << 8) | plain[off + 3];
+    size_t sub_len = ((size_t)words + 1U) * 4U;
+    if (off + sub_len > plain_len) break;
+
+    if (pt == 206 && (fmt == 1 || fmt == 2 || fmt == 4)) {
+      // PSFB: PLI (1), SLI (2), or FIR (4)
+      if (out_need_idr) *out_need_idr = true;
+    } else if (pt == 205 && fmt == 1 && sub_len >= 16) {
+      // RTPFB: Generic NACK (RFC 4585 §6.2.1)
+      for (size_t f = off + 12; f + 4 <= off + sub_len; f += 4) {
+        uint16_t pid = ((uint16_t)plain[f + 0] << 8) | plain[f + 1];
+        uint16_t blp = ((uint16_t)plain[f + 2] << 8) | plain[f + 3];
+        for (int bit = -1; bit < 16; bit++) {
+          if (bit >= 0 && ((blp & (1U << bit)) == 0)) continue;
+          uint16_t lost_seq = (bit < 0) ? pid : (uint16_t)(pid + 1 + bit);
+          uint16_t rlen = 0;
+          if (srtp->tx_ring && srtp->tx_lock) {
+            xSemaphoreTake(srtp->tx_lock, portMAX_DELAY);
+            const WebRtcSrtpCacheSlot &slot = srtp->tx_ring[lost_seq & (WEBRTC_SRTP_CACHE_SLOTS - 1)];
+            if (slot.valid && slot.seq == lost_seq && slot.len <= sizeof(retransmit_pkt)) {
+              rlen = slot.len;
+              memcpy(retransmit_pkt, slot.pkt, rlen);
+            }
+            xSemaphoreGive(srtp->tx_lock);
+          }
+          if (rlen > 0 && send_fn) {
+            if (resent_cnt < 16) {
+              send_fn(retransmit_pkt, rlen, ctx);
+              resent_cnt++;
+            } else if (out_need_idr) {
+              *out_need_idr = true;
+            }
+          } else if (out_need_idr) {
+            *out_need_idr = true;
+          }
+        }
+      }
+    }
+    off += sub_len;
+  }
+
+  if (out_nack_resent) *out_nack_resent = resent_cnt;
   return true;
 }
 
@@ -136,6 +304,7 @@ static bool SendNalu(WebRtcSrtp *srtp, const uint8_t *nalu, size_t nalu_len,
     memcpy(pkt + 12, nalu, nalu_len);
     size_t srtp_len = 0;
     if (!WebRtcSrtpProtectRtp(srtp, pkt, 12 + nalu_len, &srtp_len)) return false;
+    CacheOutgoingSrtp(srtp, pkt, srtp_len);
     return send_fn(pkt, srtp_len, ctx);
   }
 
@@ -156,6 +325,7 @@ static bool SendNalu(WebRtcSrtp *srtp, const uint8_t *nalu, size_t nalu_len,
     memcpy(pkt + 14, src, chunk);
     size_t srtp_len = 0;
     if (!WebRtcSrtpProtectRtp(srtp, pkt, 14 + chunk, &srtp_len)) return false;
+    CacheOutgoingSrtp(srtp, pkt, srtp_len);
     if (!send_fn(pkt, srtp_len, ctx)) return false;
     src += chunk;
     rem -= chunk;

@@ -67,14 +67,14 @@ static const uint8_t alignas(16) kXor80[16] = {
   0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80
 };
 
-static uint32_t PieSsd16x16(const uint8_t *cur, int cur_stride,
-                            const uint8_t *ref, int ref_stride) {
+static uint32_t PieSsd16x8(const uint8_t *cur, int cur_stride,
+                           const uint8_t *ref, int ref_stride) {
   uint32_t ssd = 0;
   const uint8_t *xor_ptr = kXor80;
   asm volatile (
     "ee.zero.accx\n"
     "ee.vld.128.ip  q7, %[xp], 0\n"
-    "movi           a8, 16\n"
+    "movi           a8, 8\n"
     "1:\n"
     "ee.vld.128.xp  q0, %[c], %[cs]\n"
     "ee.vld.128.xp  q1, %[r], %[rs]\n"
@@ -198,10 +198,10 @@ static void PieYuyvRowToYuv420(const uint8_t *src, uint8_t *dst_y,
   }
 }
 
-static uint32_t PieSsd16x16(const uint8_t *cur, int cur_stride,
-                            const uint8_t *ref, int ref_stride) {
+static uint32_t PieSsd16x8(const uint8_t *cur, int cur_stride,
+                           const uint8_t *ref, int ref_stride) {
   uint32_t ssd = 0;
-  for (int y = 0; y < 16; y++) {
+  for (int y = 0; y < 8; y++) {
     for (int x = 0; x < 16; x++) {
       int d = (int)cur[y * cur_stride + x] - (int)ref[y * ref_stride + x];
       ssd += (uint32_t)(d * d);
@@ -715,10 +715,18 @@ BuildIntra16x16Pred(uint8_t pred[256], int mode,
 }
 
 static void __attribute__((optimize("O2")))
-BuildChroma8x8DcPred(uint8_t pred[64],
-                     const uint8_t *top, const uint8_t *left,
-                     bool has_top, bool has_left) {
-  // ITU-T H.264 §8.3.4.1 exact 4x4 sub-block DC prediction for 8x8 chroma!
+BuildChroma8x8Pred(uint8_t pred[64], int mode,
+                   const uint8_t *top, const uint8_t *left,
+                   bool has_top, bool has_left) {
+  if (mode == 1 && has_left) {  // ITU-T H.264 §8.3.4.2 Intra_Chroma_Horizontal
+    for (int y = 0; y < 8; y++) memset(pred + y * 8, left[y], 8);
+    return;
+  }
+  if (mode == 2 && has_top) {   // ITU-T H.264 §8.3.4.3 Intra_Chroma_Vertical
+    for (int y = 0; y < 8; y++) memcpy(pred + y * 8, top, 8);
+    return;
+  }
+  // mode == 0: ITU-T H.264 §8.3.4.1 exact 4x4 sub-block DC prediction for 8x8 chroma!
   uint8_t dc[4];
   int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
   if (has_top) {
@@ -747,6 +755,26 @@ BuildChroma8x8DcPred(uint8_t pred[64],
     memset(pred + (y + 4) * 8 + 0, dc[2], 4);
     memset(pred + (y + 4) * 8 + 4, dc[3], 4);
   }
+}
+
+static inline uint32_t PieSsd16x16(const uint8_t *cur, int cur_stride,
+                                   const uint8_t *ref, int ref_stride) {
+  return PieSsd16x8(cur, cur_stride, ref, ref_stride) +
+         PieSsd16x8(cur + 8 * cur_stride, cur_stride, ref + 8 * ref_stride, ref_stride);
+}
+
+static inline uint32_t __attribute__((optimize("O2")))
+ChromaSad8x8Fast(const uint8_t *cur, int cur_stride, const uint8_t pred[64]) {
+  uint32_t sad = 0;
+  for (int y = 0; y < 8; y += 2) {
+    const uint8_t *c = cur + y * cur_stride;
+    const uint8_t *p = pred + y * 8;
+    for (int x = 0; x < 8; x++) {
+      int d = (int)c[x] - (int)p[x];
+      sad += (uint32_t)((d < 0) ? -d : d);
+    }
+  }
+  return sad;
 }
 
 static uint32_t Sad16x16Fast(const uint8_t *cur, int cur_stride, const uint8_t pred[256]) {
@@ -804,7 +832,8 @@ static uint8_t *AllocAligned16PreferSram(size_t sz) {
 H264PieEncoder::H264PieEncoder() {
   Width = Height = MbW = MbH = 0;
   FrameNum = IdrPicId = 0;
-  Qp = 27;
+  Qp = 24;
+  SensorGainX16 = 16;
   Initialized = false;
   RefY = RefCb = RefCr = NULL;
   PrevY = PrevCb = PrevCr = NULL;
@@ -845,7 +874,8 @@ bool H264PieEncoder::Init(uint16_t width, uint16_t height) {
   MbH = height / 16;
   FrameNum = 0;
   IdrPicId = 0;
-  Qp = 27;
+  Qp = 24;
+  SensorGainX16 = 16;
 
   size_t y_size = (size_t)width * height;
   size_t c_size = y_size / 4;
@@ -868,7 +898,7 @@ bool H264PieEncoder::Init(uint16_t width, uint16_t height) {
     Slices[s].TopNzY  = (uint8_t *)calloc(MbW * 4, 1);
     Slices[s].TopNzCb = (uint8_t *)calloc(MbW * 2, 1);
     Slices[s].TopNzCr = (uint8_t *)calloc(MbW * 2, 1);
-    Slices[s].RbspCap = 40960;
+    Slices[s].RbspCap = 131072;  // 128 KB/slice in PSRAM prevents IDR overflow on detailed scenes at QP 20-24
     Slices[s].RbspBuf = (uint8_t *)heap_caps_malloc(Slices[s].RbspCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!Slices[s].StripY || !Slices[s].StripCb || !Slices[s].StripCr || !Slices[s].RowBuf ||
         !Slices[s].TopNzY || !Slices[s].TopNzCb || !Slices[s].TopNzCr || !Slices[s].RbspBuf) {
@@ -1021,7 +1051,7 @@ size_t H264WriteSpsPpsExt(uint8_t *out_buf, size_t out_cap,
 }
 
 size_t H264PieEncoder::WriteSpsPps(uint8_t *out_buf, size_t out_cap) {
-  return H264WriteSpsPpsExt(out_buf, out_cap, MbW, MbH, 30, 0);
+  return H264WriteSpsPpsExt(out_buf, out_cap, MbW, MbH, 30, 0, -2, false);
 }
 
 void __attribute__((optimize("O2")))
@@ -1043,7 +1073,7 @@ H264PieEncoder::EncodeSlice(int slice_idx, uint16_t mby_start, uint16_t mby_end,
     20,21,22,23,24,25,26,27,28,29,29,30,31,32,32,33,34,34,35,35,
     36,36,37,37,37,38,38,38,39,39,39,39
   };
-  int cqp = kChromaQp[qp];
+  int cqp = kChromaQp[(qp >= 2) ? (qp - 2) : 0];
   int cqp_div6 = cqp / 6;
   int cqp_mod6 = cqp % 6;
   int cqbits = 15 + cqp_div6;
@@ -1067,9 +1097,9 @@ H264PieEncoder::EncodeSlice(int slice_idx, uint16_t mby_start, uint16_t mby_end,
     bw_put(&bw, 0, 1);                       // adaptive_ref_pic_marking_mode_flag = 0
   }
   bw_put_se(&bw, (int32_t)qp - 26);          // slice_qp_delta
-  bw_put_ue(&bw, 2);                         // disable_deblocking_filter_idc = 2 (decoder GPU deblocks within slice!)
-  bw_put_se(&bw, -1);                        // slice_alpha_c0_offset_div2 = -1
-  bw_put_se(&bw, -1);                        // slice_beta_offset_div2 = -1
+  bw_put_ue(&bw, 0);                         // disable_deblocking_filter_idc = 0 (decoder GPU deblocks full frame incl. y=240 slice seam!)
+  bw_put_se(&bw, 1);                         // slice_alpha_c0_offset_div2 = +1
+  bw_put_se(&bw, 1);                         // slice_beta_offset_div2 = +1
 
   memset(sc.TopNzY, 0, MbW * 4);
   memset(sc.TopNzCb, 0, MbW * 2);
@@ -1077,13 +1107,12 @@ H264PieEncoder::EncodeSlice(int slice_idx, uint16_t mby_start, uint16_t mby_end,
 
   uint32_t skip_run = 0;
   uint16_t skipped_mbs = 0;
-  // True temporal P_SKIP threshold against PrevY/PrevCb/PrevCr (last-coded raw source pixels),
-  // decoupled from static Intra-16x16 quantization error on edges/gradients:
-  // ~5,500 luma SSD (RMS 4.6 LSB vs measured ~1,500 static noise floor) in lit scenes (QP<=28),
-  // scaling up in high-ISO dark scenes (QP 33-38) to suppress thermal snow.
-  uint32_t qd = (qp > 28) ? (uint32_t)(qp - 28) : 0U;
-  const uint32_t kSkipSsdThresh = 5500U + qd * qd * 500U;
-  const uint32_t kSkipChromaSsdThresh = 3000U + qd * qd * 180U;
+  // Gain-aware PIE SIMD temporal P_SKIP threshold against PrevY/PrevCb/PrevCr (raw unquantized YUV422 pixels):
+  // scales gently with OV3660 analog gain (0x350B) so indoor 6x gain background skips at ~96% while 16x8 half-blocks catch fine motion!
+  uint32_t gain_excess = (SensorGainX16 > 16U) ? (uint32_t)(SensorGainX16 - 16U) : 0U;
+  const uint32_t kSkipSsdThresh = 5400U + gain_excess * 58U;
+  const uint32_t kSkipHalf16x8Thresh = (kSkipSsdThresh * 3U) / 5U;
+  const uint32_t kSkipChromaSsdThresh = 3000U + gain_excess * 26U;
 
   uint16_t cw = Width / 2;
   alignas(16) uint8_t pred_y[256];
@@ -1092,6 +1121,7 @@ H264PieEncoder::EncodeSlice(int slice_idx, uint16_t mby_start, uint16_t mby_end,
   alignas(16) int16_t diff_left[32], diff_right[32];
   alignas(16) int16_t dct_cm[4][16];
   uint8_t pred_cb[64], pred_cr[64];
+  uint8_t cand_cb[64], cand_cr[64];
   uint8_t rec_cb[64], rec_cr[64];
   uint8_t top_y[16], left_y[16];
   uint8_t top_cb[8], left_cb[8], top_cr[8], left_cr[8];
@@ -1128,21 +1158,24 @@ H264PieEncoder::EncodeSlice(int slice_idx, uint16_t mby_start, uint16_t mby_end,
       uint8_t *prv_cr = PrevCr + (size_t)mby * 8 * cw + mbx * 8;
 
       if (!is_idr && mby != refresh_row) {
-        uint32_t ssd = PieSsd16x16(cur_y, Width, prv_y, Width);
-        if (ssd < kSkipSsdThresh) {
-          uint32_t cssd = ChromaSsd8x8(cur_cb, cw, prv_cb, cw) +
-                          ChromaSsd8x8(cur_cr, cw, prv_cr, cw);
-          if (cssd < kSkipChromaSsdThresh) {
-            skip_run++;
-            skipped_mbs++;
-            have_sram_left = false;
-            memset(sc.LeftNzY, 0, 4);
-            memset(sc.TopNzY + mbx * 4, 0, 4);
-            memset(sc.LeftNzCb, 0, 2);
-            memset(sc.TopNzCb + mbx * 2, 0, 2);
-            memset(sc.LeftNzCr, 0, 2);
-            memset(sc.TopNzCr + mbx * 2, 0, 2);
-            continue;
+        uint32_t ssd_top = PieSsd16x8(cur_y, Width, prv_y, Width);
+        if (ssd_top < kSkipHalf16x8Thresh) {
+          uint32_t ssd_bot = PieSsd16x8(cur_y + 8 * Width, Width, prv_y + 8 * Width, Width);
+          if (ssd_bot < kSkipHalf16x8Thresh && (ssd_top + ssd_bot) < kSkipSsdThresh) {
+            uint32_t cssd = ChromaSsd8x8(cur_cb, cw, prv_cb, cw) +
+                            ChromaSsd8x8(cur_cr, cw, prv_cr, cw);
+            if (cssd < kSkipChromaSsdThresh) {
+              skip_run++;
+              skipped_mbs++;
+              have_sram_left = false;
+              memset(sc.LeftNzY, 0, 4);
+              memset(sc.TopNzY + mbx * 4, 0, 4);
+              memset(sc.LeftNzCb, 0, 2);
+              memset(sc.TopNzCb + mbx * 2, 0, 2);
+              memset(sc.LeftNzCr, 0, 2);
+              memset(sc.TopNzCr + mbx * 2, 0, 2);
+              continue;
+            }
           }
         }
       }
@@ -1262,9 +1295,33 @@ H264PieEncoder::EncodeSlice(int slice_idx, uint16_t mby_start, uint16_t mby_end,
       PieCopy16x16Strided(rec_y, 16, ref_y, Width);
       PieCopy16x16Strided(cur_y, Width, prv_y, Width);
 
-      // Chroma Cb & Cr 8x8 DC prediction + 4x4 DCT + 2x2 DC Hadamard + 32-bit quant + SRAM recon
-      BuildChroma8x8DcPred(pred_cb, top_cb, left_cb, has_top, has_left);
-      BuildChroma8x8DcPred(pred_cr, top_cr, left_cr, has_top, has_left);
+      // Chroma Cb & Cr 8x8 3-mode (0=DC, 1=Horz, 2=Vert) prediction + 4x4 DCT + 2x2 DC Hadamard + 32-bit quant + SRAM recon
+      int best_c_mode = 0;
+      BuildChroma8x8Pred(pred_cb, 0, top_cb, left_cb, has_top, has_left);
+      BuildChroma8x8Pred(pred_cr, 0, top_cr, left_cr, has_top, has_left);
+      uint32_t best_c_sad = ChromaSad8x8Fast(cur_cb, cw, pred_cb) + ChromaSad8x8Fast(cur_cr, cw, pred_cr);
+      if (has_left) {
+        BuildChroma8x8Pred(cand_cb, 1, top_cb, left_cb, has_top, has_left);
+        BuildChroma8x8Pred(cand_cr, 1, top_cr, left_cr, has_top, has_left);
+        uint32_t csad = ChromaSad8x8Fast(cur_cb, cw, cand_cb) + ChromaSad8x8Fast(cur_cr, cw, cand_cr);
+        if (csad < best_c_sad) {
+          best_c_sad = csad;
+          best_c_mode = 1;
+          memcpy(pred_cb, cand_cb, 64);
+          memcpy(pred_cr, cand_cr, 64);
+        }
+      }
+      if (has_top) {
+        BuildChroma8x8Pred(cand_cb, 2, top_cb, left_cb, has_top, has_left);
+        BuildChroma8x8Pred(cand_cr, 2, top_cr, left_cr, has_top, has_left);
+        uint32_t csad = ChromaSad8x8Fast(cur_cb, cw, cand_cb) + ChromaSad8x8Fast(cur_cr, cw, cand_cr);
+        if (csad < best_c_sad) {
+          best_c_sad = csad;
+          best_c_mode = 2;
+          memcpy(pred_cb, cand_cb, 64);
+          memcpy(pred_cr, cand_cr, 64);
+        }
+      }
 
       int16_t cb_dc_q[4], cr_dc_q[4];
       int16_t cb_ac_q[4][15], cr_ac_q[4][15];
@@ -1363,8 +1420,8 @@ H264PieEncoder::EncodeSlice(int slice_idx, uint16_t mby_start, uint16_t mby_end,
       int cbp_luma = any_y_ac ? 1 : 0;
       uint32_t i_mb_type = 1 + (uint32_t)best_mode + 4 * (uint32_t)cbp_chroma + 12 * (uint32_t)cbp_luma;
       bw_put_ue(&bw, is_idr ? i_mb_type : (i_mb_type + 5));
-      bw_put_ue(&bw, 0);  // intra_chroma_pred_mode = 0 (DC)
-      bw_put_se(&bw, 0);  // mb_qp_delta = 0
+      bw_put_ue(&bw, (uint32_t)best_c_mode);  // intra_chroma_pred_mode: 0=DC, 1=Horz, 2=Vert
+      bw_put_se(&bw, 0);                      // mb_qp_delta = 0
 
       int nC_dc = CalcNc(has_left, sc.LeftNzY[0], has_top, sc.TopNzY[mbx * 4 + 0]);
       EncodeCavlcBlock(&bw, y_dc_q, 16, nC_dc);
@@ -1447,8 +1504,8 @@ size_t H264PieEncoder::EncodeYuyvFrame(const uint8_t *yuyv, uint8_t *out_buf, si
   }
 
   uint8_t qp = Qp;
-  if (qp < 22) qp = 22;
-  if (qp > 42) qp = 42;
+  if (qp < 20) qp = 20;
+  if (qp > 31) qp = 31;
   uint16_t refresh_row = (uint16_t)(FrameNum % MbH);
   uint16_t mid = MbH / 2;
 
@@ -1464,27 +1521,35 @@ size_t H264PieEncoder::EncodeYuyvFrame(const uint8_t *yuyv, uint8_t *out_buf, si
   xSemaphoreTake(WorkDoneSem, portMAX_DELAY);
 
   if (Slices[0].RbspLen == 0 || Slices[1].RbspLen == 0) {
+    Qp = 30;
     return 0;
   }
 
   uint8_t nal_hdr = is_idr ? 0x65 : 0x41;
   size_t n0 = WriteAnnexB(out_buf + out_pos, out_cap - out_pos, nal_hdr, Slices[0].RbspBuf, Slices[0].RbspLen);
-  if (n0 == 0) return 0;
+  if (n0 == 0) { Qp = 30; return 0; }
   out_pos += n0;
 
   size_t n1 = WriteAnnexB(out_buf + out_pos, out_cap - out_pos, nal_hdr, Slices[1].RbspBuf, Slices[1].RbspLen);
-  if (n1 == 0) return 0;
+  if (n1 == 0) { Qp = 30; return 0; }
   out_pos += n1;
+
+  // Motion-proportional rate control: keeps full-frame motion crisp (QP <= 29) without blocking
+  uint32_t total_mbs_frame = (uint32_t)MbW * MbH;
+  uint32_t skipped_total   = (uint32_t)Slices[0].SkippedMbs + Slices[1].SkippedMbs;
+  uint32_t coded_total     = (total_mbs_frame > skipped_total) ? (total_mbs_frame - skipped_total) : 0U;
+  uint32_t p_budget_hi     = 2200U + coded_total * 20U;
+  uint32_t p_budget_lo     = 1000U + coded_total * 10U;
 
   if (is_idr) {
     IdrPicId++;
-    if (out_pos > 26000 && Qp < 40) Qp += 3;
-    else if (out_pos > 18000 && Qp < 40) Qp += 2;
-    else if (out_pos < 10000 && Qp > 22) Qp -= 1;
+    if (out_pos > 36000U && Qp < 29) Qp += 1;
+    else if (out_pos < 14000U && Qp > 20) Qp -= 1;
   } else {
-    if (out_pos > 11000 && Qp < 40) Qp += 2;
-    else if (out_pos > 6500 && Qp < 40) Qp += 1;
-    else if (out_pos < 2200 && Qp > 22) Qp -= 1;
+    if (out_pos > 44000U && Qp < 31) Qp += 2;
+    else if (out_pos > p_budget_hi && Qp < 29) Qp += 1;
+    else if (out_pos < p_budget_lo && Qp > 20) Qp -= 1;
+    else if (Qp > 29 && out_pos < 44000U) Qp -= 1;
   }
 
   FrameNum++;

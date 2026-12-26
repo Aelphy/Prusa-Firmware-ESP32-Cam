@@ -124,6 +124,7 @@ public:
 
   // Internal entry point for Core 0 slice worker task
   void WorkerLoop();
+  void SetSensorGainX16(uint8_t gain_x16) { SensorGainX16 = gain_x16 ? gain_x16 : 16; }
 
 private:
   uint16_t Width;
@@ -133,6 +134,7 @@ private:
   uint32_t FrameNum;
   uint32_t IdrPicId;
   uint8_t  Qp;
+  uint8_t  SensorGainX16;
   bool     Initialized;
 
   // Reconstructed reference frame in PSRAM (YUV420 planar, 16-byte aligned)
